@@ -1,0 +1,6 @@
+interface:
+  display_name: "Blender 多镜头批渲染"
+  short_description: "按镜头表试渲、提交与监控多镜头批渲染，隔离失败占位、续跑补帧并输出 H.264 审片"
+  default_prompt: "请使用 $blender-render-batch 核对镜头表与缓存身份，先按风险试渲代表帧或连续短段，再提交批渲染并验收逐帧原图与 H.264 审片。"
+policy:
+  allow_implicit_invocation: true
