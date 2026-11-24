@@ -1,27 +1,43 @@
-# Colab render batches
+# Colab 远端批渲染与断线恢复
 
-The cloud runner supports self-contained Cycles projects on Linux. It validates the Blender download with the pinned upstream checksum and checks the source identity for every shot. Use the default no-mount notebook mode when the account permits only a separately authorized file-transfer path. The optional native Drive mount may require Google to ask for additional access.
+用户点名使用 Google Colab 跑整组 Blender 动画时，按本指南组织提交、分段回读、换机恢复与终稿回收。镜头清单格式、画质标准和交付验收与本地批次保持一致。
 
-## Prepare and run
+## 入口与环境准备
 
-1. Read the cloud runner help. Prepare a JSON request and put the saved, self-contained projects under `inputs/` in the batch directory. Run [the procedural example](https://github.com/tsist/blender-render-batch/blob/main/examples/create_demo.py) with `-- NEW_DIRECTORY --backend colab` to generate a multi-project manifest and measured hashes. Split intentional camera changes into separate requests.
-2. Confirm the compute entitlement, the authorized account and the destination before creating a runtime. Select an available CUDA GPU. Never log signed URLs, headers, OAuth credentials or proxy tokens.
-3. Use [the portable notebook](https://github.com/tsist/blender-render-batch/blob/main/colab/Blender-Cycles-Colab.ipynb) or use the official managed Colab MCP runtime and file APIs to transfer the runner and a hashed input archive. First run `bootstrap --work WORK`. Use only a single writer for each batch.
+新批次使用工作区的便携 Notebook（`<PROJECT_ROOT>/opensource/blender-render-batch/colab/Blender-Cycles-Colab.ipynb`），默认以传输模式启动且关闭算力开关，配合官方托管 `colab-render` MCP（`https://colaboratory.googleapis.com/mcp`）按小段导出、校验并通过授权私有 Drive 持久化。
 
-```bash
-python colab/colab_environment.py plan --batch BATCH --stage final --segment-frames 3
-python colab/colab_environment.py run --batch BATCH --work WORK --device CUDA --gpu T4 --checkpoint-dir CHECKPOINTS
-```
+云端优先承接自包含 Cycles 工程（输出 RGB 8 位 PNG 与 24 fps SDR 审片）。在云端跑 EEVEE 或迁移到其他 Linux 云 GPU 之前，先在目标机器实测驱动、图形后端、无头渲染以及跨机续接，再跑整组。
 
-Use `--help` on each action to confirm its accepted options. A routine run writes the full preview and final when the source is supported. A partial run returns a nonzero status and may still deliver successful shots. Read `delivery/<stage>/review.json` before retrying.
+## 登录、额度与权限核对
 
-## Unattended storage and recovery with a transfer connector
+动手创建运行时前，按顺序完成四项核对：
 
-- Export the frozen inputs with `export --batch BATCH --kind inputs --archive inputs.zip`. Persist the archive and its receipt in the authorized private storage. Transfer only the data this batch needs.
-- Run the ranges from `plan` as separate calls to `render --batch BATCH --work WORK --stage STAGE --device CUDA --gpu T4 --shot SHOT --frames FIRST LAST --checkpoint-dir CHECKPOINTS`. For each call, take the resulting checkpoint ZIP and SHA-256 from the runtime file API, write into the private destination, then read it back or verify the remote checksum and length before advancing. If the platform rejects further compute, give the user the last durable receipts.
-- On a fresh runtime, restore the verified inputs first, then the completed checkpoint ZIPs, using `restore --batch BATCH --archive FILE --sha256 DIGEST`. Recheck identities, resume only missing work and keep shot order. Legacy cloud render receipts without camera attestation require a fresh render. Old request layouts can still be read.
-- Generate the group review using `review --batch BATCH --work WORK --stage final --device CUDA --gpu T4`. Export `--kind results` for the final media and receipts. Return the local originals and H.264 review, with a visibly incomplete group when needed. Release this batch's runtime after confirming durable storage and local recovery.
+1. **连接与登录**：检查 `colab-render` MCP 配置与可用工具。需要登录时在项目根目录运行 `codex mcp login colab-render`。Google 账号选择页出现唯一以 **Tao** 开头的账号时，沿用已获长期批准的同账号、同用途、同权限授权完成登录；遇到多个匹配项、需要本人验证或请求扩大访问范围时，停在当前步骤请用户处理。账号邮箱、回调 URL、令牌和代理认证头留在登录流程或当前进程内。
+2. **核实额度与机型**：用 `get_subscription` 和 `list_runtime_specs` 查当前档位和可用 GPU 规格，在 Colab「设置 → 订阅」确认 Google AI Pro 方案（每月随附 200 CCU），在「查看资源」查余额。确认本批使用 AI Pro 随附额度即可开始，无需逐段手动估算；一旦额度耗尽、资格失效或平台拒绝分配，立即停下启动与续跑，保住已验证分段。需要购买、升级或绑定付费 Cloud Billing 时先向用户请示。
+3. **锁定私有 Drive 目录**：使用用户指定或获准创建的私有 Drive 文件夹。核对账号、文件夹 ID、共享权限（含继承）、读写能力与剩余空间，把所有输入、检查点和结果读写限定在获准目录内。
+4. **按需启用工具**：只启用本批实际需要的最少工具（运行时创建/读取/释放、会话创建、代码执行）。当前会话只暴露只读工具时，可从项目根以独立 Codex CLI `app-server --listen stdio://` 临时配置 `mcp_servers.colab-render.enabled_tools`，先跑 `mcpServerStatus/list` 核对 schema，再用 `mcpServer/tool/call` 调度。
 
-With hosted MCP, a local response timeout does not imply execution stopped. Keep the runtime, session, execution UUID and segment receipt. Use official reattachment semantics and inspect the segment before trying again. When moving to another Linux GPU service, recheck the Blender build, GPU/driver, durable storage, and checksum transfers. Cloud EEVEE needs independent validation.
+## 传输路线：优先挂载，受限时走文件侧栏
 
-[Hosted MCP reference](https://developers.google.com/colab/api/reference/mcp) · [Runtime file API](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime) · [Colab FAQ](https://research.google.com/colaboratory/faq.html)
+- **常规路线（Drive 挂载）**：授权挂载可用时，Notebook 直接把 Blender 缓存、分段检查点和结果写进指定私有 Drive 目录，并在运行时本地盘执行渲染。复用已有 Blender 缓存前先校验 SHA256；缓存缺失时从官方源下载并校验后再用。
+- **备用路线（文件侧栏 + Drive 连接器）**：若 Google 授权页只勾选文件权限导致 `drive.mount` 失败，改用官方 Colab 文件侧栏配合已授权的私有 Drive 连接器做双向传输：
+  1. 上传已校验的输入或恢复 ZIP，在 `/content` 下隔离解包。
+  2. 用 Notebook 内的 `colab_environment.py` 依次运行 `bootstrap`、`render --stage preview`、`render --stage final`，全组齐备后运行 `review --stage final`。分段执行用 `--shot` 和 `--frames` 指定。
+  3. 打包输入、请求、`checkpoints/` 和已出片的 `delivery/`，闭合 ZIP 后算出 SHA256，经文件侧栏取回并存入私有 Drive 的 `checkpoints/`，记录 Drive 文件 ID、字节数与 SHA256。
+  4. 换机恢复时，先从连接器按文件 ID 取回原始字节、落盘校验 SHA256，再上传到新运行时，按同一版本、设备和设置继续，核对每段的 `reused`、`rendered` 与 `missing`。
+
+使用运行时文件接口传输数据时，单次 PUT 控制在 50 MB 以内，超过限制的文件按官方分块契约处理。代理认证令牌只在进程内按有效期刷新。
+
+## 提交、分段执行与断线续跑
+
+1. **冻结跨平台输入**：保存有序镜头清单，冻结工程、相对路径依赖及缓存的 SHA256、场景/视图层/相机、帧段、引擎、设置和色彩配置。上传前先检查 Linux 路径分隔符与大小写，确保只上传获准输入副本。
+2. **全程留痕与幂等控制**：记录批次号、镜头号、帧段、运行时 ID、session ID 和每次执行的 `executionId`。若平台支持指定运行时 ID，创建前先写入计划；创建响应不明时先按该 ID 查明状态，确认未创建成功再重试。同一批次始终保持单一运行时写入。
+3. **处理长执行超时**：托管 `execute_code` 单次调用最长等待 600 秒，超时后代码可能仍在远端跑。符合重接条件时用同一个 `session` 和 `executionId` 接回结果，并先核对远端状态与持久化产物；因为已结束的 `executionId` 重复调用会再次执行代码，每个分段在开算前都要先检查本地和 Drive 已有完成记录。
+4. **逐段校验落盘**：每算完一小段，核对帧集完整性、尺寸规格与解码结果，把闭合帧包连同 SHA256、字节数、资产和设置身份写进私有 Drive，读回校验后再标记该段完成。上传响应丢失时，先按批次与分段身份查 Drive 已存文件再决定是否重传。
+5. **换机恢复与释放算力**：重连后先核对运行时状态、Drive 清单与成员哈希，直接复用符合输入与设置身份的好帧，只重试缺帧和坏帧。失败原因精确记录到镜头与帧段，同组其他独立镜头照常推进。源工程或设置变动时另起新批次。所有分段持久化并验妥后，释放本批自建的运行时并复核释放结果。
+
+## 回收与本地终验
+
+- 取回整组无损原图序列、单镜审片、按顺序拼接的整组 H.264 审片和完整清单。若有镜头失败，先交付带占位段的过渡组片，待补齐后再出正式组片。
+- 在本机按清单比对每帧归属与 SHA256，全量独立解码视频检查帧数、时间戳和 SDR BT.709 色彩标记，并人工播片查镜头顺序、段间接缝、颜色、闪烁与拖影。
+- 发生过换机恢复的批次，在交付记录里写明前后运行时、实际重渲帧集、保留段 SHA 与最终回收位置。

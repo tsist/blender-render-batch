@@ -1,25 +1,116 @@
 ---
 name: blender-render-batch
-description: Submit and monitor ordered Blender animation shots, deliver lossless frames and review movies, and resume missing frames after an interruption. Use for saved Blender projects, local batch rendering, or a user-approved Colab run.
+description: 按镜头表提交和监控 Blender 多镜头批渲染，先试渲代表帧或连续短段，再输出逐帧原图与 H.264 审片，并在单镜失败时隔离占位与续跑补算。接到已保存工程的多镜头动画渲染、审片回收、断点续跑或 Colab 云端批渲染时使用。
+metadata:
+  version: "1.0.0"
 ---
 
-# Blender render batches
+# Blender 多镜头批渲染
 
-Use the saved projects and intended review format to plan the batch. Preserve the selected render engine, camera, color management, and quality settings. Use a separate batch for changed inputs.
+本技能负责把定稿的场景和镜头表稳定算成逐帧原图、单镜与整组 H.264 审片，并在出现缺坏帧时做隔离占位与单镜续跑，属于 [渲染与风格化部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/render.md)。普通静帧或单段测试可直接用 `blenderctl.ps1 render run`，多镜头成组出片按本手册执行。
 
-## Start a batch
+## 怎么做
 
-1. Resolve the ordered shots and each saved file, scene, view layer, camera, inclusive frame range, output format, and device. Expand timeline camera cuts into explicit shots. Identify external assets and caches before freezing the inputs.
-2. For Windows, read [the local CLI and panel guide](references/local.md), then inspect `render batch submit --help` on the installed version. Use the actual device ID from `render devices` when the backend requires one.
-3. Record the submitted manifest, batch ID and directory. A normal run makes a full-speed low-resolution preview and then renders the final with the saved settings. Read the same batch directory in the Blender panel.
+### 1. 查清入口、设备与上游文件
 
-## Monitor and deliver
+动手前先查当前命令和可用发行版，省去凭记忆猜参数的麻烦。
 
-- Use `render batch wait ID --wait-seconds 30` to wait for changes. Inspect the reported stage and messages before retrying. Device activity, disk space and queued work can affect completion time. Report remaining time as a range using same-device completed frame timings, remaining frames, and the time for initialization, transfer or encoding. If the deadline is at risk, offer scheduling, segmentation or supported device choices within the agreed render settings.
-- On resume, use the same batch directory and software. Confirm the reported shot/frame identities, PNG checksums and actual missing frame set. For changed inputs, use a new batch and document why any old frames are safe to reuse. With no matching input and settings evidence, treat those frames as belonging to the old batch.
-- Deliver each successful shot and the ordered review. An incomplete review retains failed shots' slots and durations. Verify the media decodes, timestamps are continuous and the agreed color tags are present. Watch at normal speed for flicker, detail dropouts and denoising trails, and inspect representative PNGs at full size.
-- Compare speed with repeated same-device runs of the same source and frame range. Show a continuous comparison, original-size detail and timing. Save a quality preset only after the user approves the visual result and its applicability.
+```powershell
+$ctl = './blenderctl.ps1'
+& $ctl discover --product render-batch
+& $ctl render batch --help
+& $ctl render devices
+```
 
-## Colab
+拿到上游交来的已保存 `.blend` 副本后，核对四件事：交片顺序与镜头表（场景、视图层、相机、首末帧）、分辨率与帧率、外部贴图路径与 SHA256、已烘焙的物理或几何缓存回执。源工程带有原生相机时间线标记时，先按镜头表展开明确每镜机位，或在提交时指定 `--render-batch-release 0.3.1-dev` 按镜头帧段校验切点。
 
-Default to local execution. For a user-approved cloud run, follow [the Colab environment and checkpoint guide](references/colab.md). Use the authorized account, compute entitlement and private project storage for that request. Confirm enough policy evidence before requesting a runtime, retain verified checkpoints, and release only the runtime owned by the batch.
+默认在本机渲染。用户明确要求使用云端算力时，转按 [Colab 远端批渲染指南](references/colab.md) 执行整组。
+
+### 2. 按风险先试渲，再锁清单
+
+整批开算前先做小范围试渲，把曝光、噪点、缓存和描边问题挡在正式耗时之前。
+
+- **静态或缓动镜头**：抽一两张代表帧跑单帧试渲，确认构图、曝光和贴图完整。
+- **运镜、物理模拟或三渲二描边镜头**：跑一小段连续帧，连播检查闪烁、布料跳帧和轮廓线稳定度。
+
+画面和速度确认过关后，编写 UTF-8 镜头清单（`manifest.json`），逐镜锁定源工程路径、SHA256、机位、帧段、缓存回执与真实设备 ID。若硬件、引擎与负载符合 [粒子喷泉 OptiX 8 线程预设](presets/particle-fountain-optix-8-threads-v1.json) 的条件，在清单里写入 `cpu_threads: 8` 随批次锁定；换了显卡、降噪器或场景复杂度明显变化时，先同条件测一小段再定线程数。
+
+### 3. 提交批次并用 wait 盯进度
+
+为本次任务建独立的 `--jobs-dir`，准备好带 `zscale` 和 `libx264` 的 `ffmpeg` 与同版本 `ffprobe`，提交并冻结输入。
+
+```powershell
+# 默认发行版提交新批次
+& $ctl --jobs-dir $jobs --timeout 7200 --async render batch submit `
+    --manifest $manifest --ffmpeg $ffmpeg --ffprobe $ffprobe
+
+# 需要按镜头帧段校验 SOURCE_V1 原生相机切点时显式选定发行版
+& $ctl --render-batch-release 0.3.1-dev --jobs-dir $jobs --timeout 7200 --async render batch submit `
+    --manifest $manifest --ffmpeg $ffmpeg --ffprobe $ffprobe
+
+# 查状态与等待阶段性进展（wait_seconds 范围 0-55）
+& $ctl --jobs-dir $jobs render batch status $batchId
+& $ctl --jobs-dir $jobs render batch wait $batchId --wait-seconds 30
+```
+
+自动化脚本也可以把同一套动作写成 UTF-8 JSON，经 `& $ctl --jobs-dir $jobs request $reqFile` 调用 `render.batch.submit`、`render.batch.status`、`render.batch.wait`、`render.batch.cancel` 或 `render.batch.resume`。
+
+批次通过预检后，先输出低分辨率整段预览，再自动接着算终稿。`wait` 单次最多等 55 秒，到点仍在跑就用同一个 `$batchId` 接着等。Blender 3D 视图侧栏「渲染批次」读取同一份状态目录，两边进度实时一致。
+
+### 4. 失败镜隔离占位与单镜续跑
+
+整组渲染时，单个镜头失败会影响不到其他独立镜头。其余镜头照常跑完，系统会在整组审片里用占位段（`placeholder`）保住失败镜头的原位置与时长，方便先审整体节奏。
+
+需要暂停腾出算力或排查问题时，按下面步骤安全接续：
+
+1. 对原批次执行 `& $ctl --jobs-dir $jobs render batch cancel $batchId`，等状态落到 `paused` 再动下一步。
+2. 检查批次目录下 `shots/s-<镜头ID>/preview-frames.json` 与 `final-frames.json`，核对已验帧的路径、解码结果与哈希，同时看 `attempt_errors` 和底层作业日志定位失败原因。
+3. 解决磁盘、编码或单镜卡点后，沿用原来的 `--jobs-dir` 和 `$batchId` 执行 `& $ctl --jobs-dir $jobs --async render batch resume $batchId`。系统会自动识别原发行版（历史批次缺少版本戳时加 `--render-batch-release` 指定），复用已验好帧，只补算缺帧与坏帧；若原图齐备而压片中断，优先直接复用有效原图重新编码。
+4. 若需要修改源工程内容、缓存或渲染预设，在保存新副本后另起新批次提交，保持每个批次与输入指纹一一对应。
+
+本地清单字段、预检规则和状态细节见 [本地批渲染清单、命令与状态细则](references/local-1.0.md)。
+
+### 5. 找回产物并核验画面
+
+拿到旧工程或刚完工的批次，用 `render batch-panel` 找回批次目录和成片记录，用 `render batch-artifact` 做无播放器解码核验。
+
+```powershell
+# 按已保存 .blend 路径扫描历史或当前批次
+& $ctl --jobs-dir $jobs render batch-panel --operation scan-project --project $blendPath
+
+# 读取整组审片、单镜终稿或面板恢复日志
+& $ctl --jobs-dir $jobs render batch-panel --operation review --batch-directory $batchDir
+& $ctl --jobs-dir $jobs render batch-panel --operation final --batch-directory $batchDir --shot-id $shotId
+& $ctl --jobs-dir $jobs render batch-panel --operation cli-log --batch-directory $batchDir
+
+# 校验并解码已发布的审片或终稿产物
+& $ctl render batch-artifact --batch-directory $batchDir --kind review --batch-id $batchId
+& $ctl render batch-artifact --batch-directory $batchDir --kind final --batch-id $batchId --shot-id $shotId
+```
+
+工具通过后，亲自按正常速度播一遍单镜与整组 H.264 审片，查闪烁、拖影、色彩标记（SDR BT.709）和切点衔接；再打开原尺寸终稿 PNG，放大检查细粒子、高光与轮廓边缘。
+
+## 交给下游
+
+- **交付内容**：按镜头顺序排列的逐帧无损原图、单镜与整组 H.264 审片视频、帧清单（含逐帧路径与 SHA256），以及标明色彩空间、Alpha 方式、分层通道与帧段的批次状态记录。
+- **交合成部门**：附上分层序列目录、通道清单与帧段说明，供合成节点直接接线。
+- **交剪辑部门**：用 `render batch-panel --operation final --shot-id <ID>` 导出各镜成片路径与 SHA，供剪辑按稳定镜头 ID 原位换片。
+- **交用户审看**：无需后期合成的成品镜头，核对完原图与审片后直接作为**审看②（最终帧）**交付拍板。
+
+## 例子：三镜粒子动画提交、断点续跑与交剪辑
+
+接到上游任务：把定稿的 `work/fountain/shots-v02.blend`（三段带原生相机切点的镜头，含已烘焙粒子缓存回执）算成 1080p 24 fps 序列与 H.264 审片，交剪辑原位换片。
+
+1. 跑 `discover --product render-batch` 和 `render devices`，拿到本机 OptiX 设备 ID，核对工程 SHA256 与缓存回执一致。
+2. 先对三个镜头各抽 1 帧加第 2 镜连续 8 帧做试渲，确认粒子曝光正常、无闪烁，并套用 `cpu_threads: 8`。
+3. 写好 `manifest.json`，建 `work/audit/<batch>/`，加 `--render-batch-release 0.3.1-dev` 执行 `render batch submit`，拿到 `$batchId`。
+4. 用 `render batch wait $batchId --wait-seconds 30` 跟踪进度。第 1 镜算完后临时需要腾出显卡，跑 `render batch cancel $batchId` 等状态变为 `paused`。
+5. 空闲后用同一个 `--jobs-dir` 和 `$batchId` 执行 `render batch resume $batchId`。系统核对第 1 镜已验帧哈希后直接复用，接着补齐第 2、3 镜并生成整组审片。
+6. 跑 `render batch-artifact` 校验解码、帧数和 BT.709 标记，人工看完审片与原尺寸 PNG 无误后，用 `render batch-panel --operation final` 导出三镜成片路径与 SHA，连同逐帧原图清单交给剪辑部门原位换片。
+
+## 参考
+
+- [本地批渲染清单、命令与状态细则](references/local-1.0.md)
+- [Colab 远端批渲染与断线恢复](references/colab.md)
+- [已批准调度预设：粒子喷泉 OptiX 8 线程](presets/particle-fountain-optix-8-threads-v1.json)
+- [版本证据、契约与历史验收索引](references/sources.md)
