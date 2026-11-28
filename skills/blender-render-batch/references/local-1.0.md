@@ -50,7 +50,7 @@ $ctl = './blenderctl.ps1'
   - `scene`、`view_layer`、`camera`：实取自源工程的场景名、视图层名与相机名。
   - `frame_start`、`frame_end`：首尾均包含在内的帧号。
   - `settings`：填 `"source"`，沿用源工程里定好的渲染设置。
-  - `device`：填 `render devices` 实查出的设备对象。Cycles GPU 写 `{"backend": "OPTIX", "id": "..."}` 或 `"CUDA"`，Cycles CPU 写 `{"backend": "CPU"}`，EEVEE 写 `{"backend": "GRAPHICS"}`。
+  - `device`：默认锁定 GPU。Cycles 按 `render devices` 实查结果填写，例如 `{"backend": "OPTIX", "id": "..."}` 或同结构的 `CUDA` 后端。EEVEE 和 Workbench 写 `{"backend": "GRAPHICS"}`，由宿主图形上下文分配设备。匹配锁定的 CPU 渲染或明确进行 CPU 渲染恢复时，填写 `{"backend": "CPU"}`。
 - **外部依赖与缓存**：
   - 普通贴图与资源：写 `resources: [{"path": "...", "expected_sha256": "..."}]`，`path` 相对 `.blend` 所在目录。
   - 受管几何或物理缓存：写 `cache_manifest: {"file": "...", "expected_sha256": "..."}`，回执必须绑定同一份源工程 SHA。若旧缓存回执因实现版本变化未通过核验，先在当前环境下重读副本、比对完整缓存清单并确认帧覆盖一致，再生成新回执；发现内容或帧段有差异时，先界定修改与重烘范围。
@@ -77,5 +77,7 @@ CLI 与 Blender 侧栏「渲染批次」面板共用批次目录下的 `status.j
 ## 性能调优与预设沉淀
 
 测速时同时记录端到端墙钟时间和渲染器内部耗时。GPU 批次偏慢时，优先排查四项：CPU 线程数、CPU 降噪耗时、缓存校验开销与场景初始化时间。
+
+Cycles 的渲染设备与降噪设备分别核对。采用 `settings: "source"` 时，先在工作副本确认 `cycles.denoiser` 与 `cycles.denoising_use_gpu`，再冻结工程 SHA256。试渲时对照报告中的设备与降噪设置回读，结合渲染、降噪阶段的日志及 GPU 监控确认实际路径和显存峰值。设置回读只证明配置生效，监控缺失时注明证据范围。
 
 要沉淀成新的可复用预设时，在同一片段、相同硬件与设置下多次测速，并打开原尺寸终稿和连续播放视频对照画质，经用户认可后再把预设写进 `presets/` 目录。

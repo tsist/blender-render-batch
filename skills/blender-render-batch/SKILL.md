@@ -7,6 +7,8 @@ metadata:
 
 # Blender 多镜头批渲染
 
+多层 EXR 批次可显式调用 `blenderctl --edition render-batch@1.0.0-rc2 render batch submit`。按镜头登记帧率、与源相机一致的画幅、`MASTER_EXR32`、通道及合成栈。保存批次的运行时标记，后续 `status`、`wait`、`resume` 沿用原目录和批次 ID。
+
 本技能负责把定稿的场景和镜头表稳定算成逐帧原图、单镜与整组 H.264 审片，并在出现缺坏帧时做隔离占位与单镜续跑，属于 [渲染与风格化部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/render.md)。普通静帧或单段测试可直接用 `blenderctl.ps1 render run`，多镜头成组出片按本手册执行。
 
 ## 怎么做
@@ -24,7 +26,9 @@ $ctl = './blenderctl.ps1'
 
 拿到上游交来的已保存 `.blend` 副本后，核对四件事：交片顺序与镜头表（场景、视图层、相机、首末帧）、分辨率与帧率、外部贴图路径与 SHA256、已烘焙的物理或几何缓存回执。源工程带有原生相机时间线标记时，先按镜头表展开明确每镜机位，或在提交时指定 `--render-batch-release 0.3.1-dev` 按镜头帧段校验切点。
 
-默认在本机渲染。用户明确要求使用云端算力时，转按 [Colab 远端批渲染指南](references/colab.md) 执行整组。
+默认在本机渲染。用户明确要求在 Colab 正式出片时，默认选 NVIDIA L4 或经实渲验证的更高档 GPU，并配高 RAM 运行时。按 [Colab 远端批渲染指南](references/colab.md) 核验实机并试渲通过后提交整组，所需规格不可分配时禁止静默降级到标准 T4。
+
+**新批次默认用 GPU 完成渲染。** Cycles 从 `render devices` 的检测结果中显式选取当前运行时支持的 GPU 后端及设备 ID。EEVEE 和 Workbench 沿用宿主 `GRAPHICS` 图形路径。只有需要匹配已锁定的 CPU 渲染或降噪设置，或确认 GPU 路径故障并选定 CPU 恢复方案时，才显式使用 CPU 并记录原因。设备失效时按失败镜处理，禁止静默回退 CPU 或切换降噪算法。
 
 ### 2. 按风险先试渲，再锁清单
 
@@ -32,6 +36,7 @@ $ctl = './blenderctl.ps1'
 
 - **静态或缓动镜头**：抽一两张代表帧跑单帧试渲，确认构图、曝光和贴图完整。
 - **运镜、物理模拟或三渲二描边镜头**：跑一小段连续帧，连播检查闪烁、布料跳帧和轮廓线稳定度。
+- **Cycles 降噪已启用**：优先验证在 GPU 上运行原降噪算法。固定采样和降噪输入，在原尺寸对比同一代表帧，动画再对比同一短段。确认细节与时序稳定，核对实际设备和峰值显存有余量后，再在工作副本锁定该设置。设备枚举只确认检测结果，试渲要结合实际日志与设备监控核实。
 
 画面和速度确认过关后，编写 UTF-8 镜头清单（`manifest.json`），逐镜锁定源工程路径、SHA256、机位、帧段、缓存回执与真实设备 ID。若硬件、引擎与负载符合 [粒子喷泉 OptiX 8 线程预设](presets/particle-fountain-optix-8-threads-v1.json) 的条件，在清单里写入 `cpu_threads: 8` 随批次锁定；换了显卡、降噪器或场景复杂度明显变化时，先同条件测一小段再定线程数。
 
@@ -66,7 +71,7 @@ $ctl = './blenderctl.ps1'
 1. 对原批次执行 `& $ctl --jobs-dir $jobs render batch cancel $batchId`，等状态落到 `paused` 再动下一步。
 2. 检查批次目录下 `shots/s-<镜头ID>/preview-frames.json` 与 `final-frames.json`，核对已验帧的路径、解码结果与哈希，同时看 `attempt_errors` 和底层作业日志定位失败原因。
 3. 解决磁盘、编码或单镜卡点后，沿用原来的 `--jobs-dir` 和 `$batchId` 执行 `& $ctl --jobs-dir $jobs --async render batch resume $batchId`。系统会自动识别原发行版（历史批次缺少版本戳时加 `--render-batch-release` 指定），复用已验好帧，只补算缺帧与坏帧；若原图齐备而压片中断，优先直接复用有效原图重新编码。
-4. 若需要修改源工程内容、缓存或渲染预设，在保存新副本后另起新批次提交，保持每个批次与输入指纹一一对应。
+4. 若需要修改源工程内容、缓存或渲染预设，在保存新副本后另起新批次提交，保持每个批次与输入指纹一一对应。同一镜头已有锁定输出时，补帧须沿用原降噪算法与执行设备设置。确需改动时，在新批次重算整镜，避免在一镜内混用两套降噪结果。
 
 本地清单字段、预检规则和状态细节见 [本地批渲染清单、命令与状态细则](references/local-1.0.md)。
 

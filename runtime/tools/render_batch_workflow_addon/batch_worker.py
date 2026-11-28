@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Prepare a private scene snapshot and observe the project's render scheduler."""
+
+from fractions import Fraction
+from hashlib import file_digest
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+import bpy
+
+_TERMINAL = {"completed", "partial", "failed", "paused"}
+
+
+def _write(path, value):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            temp.replace(path)
+            return
+        except OSError as error:
+            # A Blender timer may still have the previous JSON generation open.
+            if getattr(error, "winerror", None) not in {5, 32, 33} or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.015)
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _launch_prefix(request):
+    return [
+        request["pwsh"], "-NoProfile", "-NonInteractive", "-File", request["launcher"],
+        "--blender", bpy.app.binary_path, "--jobs-dir", request["jobs"],
+        "render", "batch",
+    ]
+
+
+def _invoke(argv, log):
+    child = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    with log.open("ab") as stream:
+        stream.write(child.stdout + child.stderr)
+    try:
+        response = json.loads(child.stdout)
+    except (ValueError, UnicodeError) as error:
+        raise RuntimeError("批渲染调度器未返回有效回执，请查阅调度日志") from error
+    if not response.get("ok"):
+        detail = response.get("error") or {}
+        raise RuntimeError(detail.get("message", "批渲染调度请求失败"))
+    return response
+
+
+def _resolution(render):
+    width = render.resolution_x
+    height = render.resolution_y
+    divisor = math.gcd(width, height)
+    unit_x, unit_y = width // divisor, height // divisor
+    factor = max(1, round(divisor * render.resolution_percentage / 100))
+    factor = max(factor, math.ceil(16 / min(unit_x, unit_y)))
+    even_factor = 2 * math.ceil(factor / 2)
+    return even_factor * unit_x, even_factor * unit_y
+
+
+def _prepare(request, project):
+    scene = bpy.data.scenes[request["scene"]]
+    layer = scene.view_layers[request["layer"]]
+    choices = request["settings"]
+    if choices["engine"] != "SOURCE":
+        scene.render.engine = choices["engine"]
+    engine = scene.render.engine
+    if engine not in {"CYCLES", "BLENDER_EEVEE"}:
+        raise ValueError("请选择 Cycles 或 EEVEE 引擎")
+    if choices["samples"]:
+        if engine == "CYCLES":
+            scene.cycles.samples = choices["samples"]
+        else:
+            scene.eevee.taa_render_samples = choices["samples"]
+
+    shots = request["shots"]
+    if any(shot["first"] < max(1, scene.frame_start) or shot["last"] > scene.frame_end for shot in shots):
+        raise ValueError("镜头帧段超出场景的有效范围")
+    for left, right in zip(shots, shots[1:]):
+        if left["last"] >= right["first"]:
+            raise ValueError("镜头表须按时间排列，且镜头帧段不可交叠")
+    cameras = [layer.objects.get(shot["camera"]) for shot in shots]
+    if any(camera is None or camera.type != "CAMERA" for camera in cameras):
+        raise ValueError("渲染相机必须位于当前视图层")
+    for marker in scene.timeline_markers:
+        if marker.camera and any(shot["first"] <= marker.frame <= shot["last"] for shot in shots):
+            marker.camera = None
+    for index, (shot, camera) in enumerate(zip(shots, cameras), start=1):
+        scene.timeline_markers.new(f"批渲镜头 {index:02d}", frame=shot["first"]).camera = camera
+    scene.camera = cameras[0]
+    scene.frame_set(shots[0]["first"])
+
+    passes = []
+    if choices["multilayer"]:
+        if choices["depth"]:
+            layer.use_pass_z = True
+            passes.append("Depth")
+        if choices["mist"]:
+            layer.use_pass_mist = True
+            passes.append("Mist")
+        if choices["crypto"]:
+            layer.use_pass_cryptomatte_object = True
+            passes.extend(f"CryptoObject{index:02d}" for index in range((layer.pass_cryptomatte_depth + 1) // 2))
+        if choices["denoise"]:
+            if engine != "CYCLES":
+                raise ValueError("降噪辅助通道需要 Cycles")
+            layer.cycles.denoising_store_passes = True
+            passes.extend(("Denoising Normal", "Denoising Albedo", "Denoising Depth"))
+        if choices["groups"]:
+            if engine != "CYCLES" or not layer.lightgroups:
+                raise ValueError("灯光分组输出需要 Cycles 和当前视图层的灯光分组")
+            passes.extend(f"Combined_{group.name}" for group in layer.lightgroups)
+    bpy.ops.file.pack_all()
+    if bpy.ops.wm.save_as_mainfile(filepath=str(project), relative_remap=True) != {"FINISHED"}:
+        raise RuntimeError("无法保存批渲染快照")
+    with project.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    profile = "MASTER_EXR32" if choices["multilayer"] else "REVIEW_PNG8"
+    width, height = _resolution(scene.render)
+    fps = Fraction(scene.render.fps / scene.render.fps_base).limit_denominator(1001)
+    common = {
+        "project": str(project), "expected_sha256": digest, "scene": scene.name,
+        "view_layer": layer.name, "settings": "source",
+        "device": {"backend": "CPU" if engine == "CYCLES" else "GRAPHICS"},
+        "delivery_profile": profile, "output_passes": passes, "compositor_enabled": choices["composite"],
+    }
+    return {
+        "version": "1.0", "backend": "local",
+        "delivery": {"width": width, "height": height, "fps": [fps.numerator, fps.denominator],
+                     "color": "SDR", "review_codec": "h264"},
+        "shots": [{**common, "id": f"shot{index:02d}", "camera": shot["camera"],
+                   "frame_start": shot["first"], "frame_end": shot["last"]}
+                  for index, shot in enumerate(shots, start=1)],
+    }
+
+
+def main(request_file):
+    request = _read(request_file)
+    work = request_file.parent
+    status_path = work / "progress.json"
+    result_path = work / "result.json"
+    manifest_path = work / "manifest.json"
+    log = work / "scheduler.log"
+    cancel = work / "cancel"
+    directory = ""
+    try:
+        _write(status_path, {"progress": 0.08, "detail": "准备场景快照"})
+        _write(manifest_path, _prepare(request, work / "render-ready.blend"))
+        if cancel.exists():
+            _write(result_path, {"ok": True, "state": "paused", "message": "已取消提交"})
+            return
+        _write(status_path, {"progress": 0.15, "detail": "提交批次并冻结输入"})
+        prefix = _launch_prefix(request)
+        response = _invoke([*prefix[:-2], "--async", *prefix[-2:], "submit", "--manifest", str(manifest_path),
+                            "--ffmpeg", request["ffmpeg"], "--ffprobe", request["ffprobe"]], log)
+        directory = response["artifacts"]["batch_directory"]
+        batch = Path(directory)
+        status_file = batch / "status.json"
+        cancel_sent = False
+        while True:
+            try:
+                state = _read(status_file)
+            except (FileNotFoundError, PermissionError, ValueError):
+                time.sleep(0.25)
+                continue
+            if state["state"] in _TERMINAL:
+                complete = state["state"] in {"completed", "paused", "partial"}
+                _write(result_path, {"ok": complete, "state": state["state"], "batch_directory": directory,
+                                     "message": state.get("message") or "批渲染已结束"})
+                return
+            if cancel.exists() and not cancel_sent:
+                _invoke([*prefix, "cancel", batch.name], log)
+                cancel_sent = True
+            shots = state["shots"]
+            all_frames = sum(row.get("total_frames", 0) for row in shots)
+            done = sum(row.get("completed_frames", 0) for row in shots)
+            _write(status_path, {"detail": "等待批次安全暂停" if cancel_sent else f"已核验 {done}/{all_frames} 帧",
+                                 "progress": min(0.98, 0.15 + 0.83 * done / max(1, all_frames)),
+                                 "batch_directory": directory})
+            time.sleep(0.5)
+    except Exception as error:
+        with log.open("a", encoding="utf-8") as stream:
+            traceback.print_exc(file=stream)
+        _write(result_path, {"ok": False, "error": str(error), "batch_directory": directory})
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[sys.argv.index("--") + 1]))
