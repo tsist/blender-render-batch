@@ -28,6 +28,17 @@ _directory_property = "render_batch_directory"
 _launcher_property = "render_batch_launcher"
 _jobs_root_property = "render_batch_jobs_root"
 
+
+def _launcher_file(manager):
+    value = getattr(manager, _launcher_property, "").strip()
+    if value:
+        candidate = Path(bpy.path.abspath(value)).resolve()
+        return candidate if candidate.is_file() and candidate.suffix.lower() == ".ps1" else None
+    binary = Path(bpy.app.binary_path).resolve()
+    return next((parent / "blenderctl.ps1" for parent in binary.parents
+                 if (parent / "blenderctl.ps1").is_file()), None)
+
+
 STATUS_LIMIT = 1024 * 1024
 LAUNCH_LIMIT = 4 * 1024 * 1024
 SCAN_DIRECTORY_LIMIT = 4096
@@ -839,14 +850,14 @@ def _draw_controls(layout, manager):
 
 def _draw_recovery(box, manager, state, cache):
     box.separator()
-    box.label(text="CLI 恢复请求", icon="INFO")
     if state == "running":
-        box.label(text="批次运行中；CLI 排他锁会拒绝重复恢复，拒绝原因写入输出。", icon="INFO")
-        button_text = "请求 CLI 检查恢复"
+        box.label(text="批次正在运行，可在后台日志确认续跑状态", icon="INFO")
+        button_text = "检查能否继续"
     else:
-        box.label(text="只请求 CLI 按冻结输入继续；状态仍以 status.json 为准。", icon="INFO")
-        button_text = "请求 CLI 重试/恢复"
-    box.prop(manager, _launcher_property)
+        box.label(text="从已保存的输入继续，保留已经核验的帧", icon="INFO")
+        button_text = "继续批次"
+    if _launcher_file(manager) is None:
+        box.prop(manager, _launcher_property)
     row = box.row(align=True)
     row.operator("rbw.resume_batch", text=button_text, icon="FILE_REFRESH")
     tail = _text(cache.get("cli_tail"))
@@ -855,9 +866,7 @@ def _draw_recovery(box, manager, state, cache):
         tail_icon = "ERROR" if any(
             word in lowered for word in ("error", "conflict", "failed", "失败", "拒绝")
         ) else "INFO"
-        box.label(text=f"最近 CLI: {tail}", icon=tail_icon)
-    else:
-        box.label(text="提交后由 CLI 判定；输出可在此查看。", icon="INFO")
+        box.label(text=f"最近日志：{tail}", icon=tail_icon)
 
 
 def _draw_status_box(layout, context, status, launch, cache):
@@ -899,7 +908,7 @@ def _draw_status_box(layout, context, status, launch, cache):
     if type(resume_count) is int and resume_count > 0:
         box.label(text=f"恢复次数: {resume_count}")
     if status.get("cancellation_requested"):
-        box.label(text="已请求取消；CLI 会保留通过核验的帧", icon="INFO")
+        box.label(text="已请求暂停，将保留通过核验的帧", icon="INFO")
 
     review = status.get("review")
     if isinstance(review, str) and review.strip():
@@ -920,7 +929,7 @@ def _draw_status_box(layout, context, status, launch, cache):
     row = box.row(align=True)
     row.operator("rbw.open_status", text="状态文件", icon="INFO")
     if cache.get("cli_log") is not None:
-        row.operator("rbw.open_cli_log", text="CLI 输出", icon="TEXT")
+        row.operator("rbw.open_cli_log", text="后台日志", icon="TEXT")
 
 
 def _draw_shot(layout, launch_shot, status_shot, summary):
@@ -979,7 +988,7 @@ def _draw_shot(layout, launch_shot, status_shot, summary):
                 and all(type(value) is int for value in frames)):
             actual.append(f"帧 {frames[0]}–{frames[1]}")
         if actual:
-            box.label(text="CLI 实际: " + " · ".join(actual))
+            box.label(text="后台记录：" + " · ".join(actual))
 
         message = _text(status_shot.get("message"))
         if message and not (state == "completed" and message == "已完成"):
@@ -1119,8 +1128,8 @@ class RBW_OT_open_status(bpy.types.Operator):
 
 class RBW_OT_open_cli_log(bpy.types.Operator):
     bl_idname = "rbw.open_cli_log"
-    bl_label = "查看 CLI 输出"
-    bl_description = "打开面板写入的 PowerShell/CLI 请求输出"
+    bl_label = "查看后台日志"
+    bl_description = "打开批次后台请求和排错记录"
 
     def execute(self, context):
         try:
@@ -1130,10 +1139,10 @@ class RBW_OT_open_cli_log(bpy.types.Operator):
             return {"CANCELLED"}
         path = root / CLI_LOG_NAME
         if not path.is_file():
-            self.report({"INFO"}, "尚无 CLI 输出；请先请求 CLI 恢复")
+            self.report({"INFO"}, "尚无续跑日志")
             return {"CANCELLED"}
         if path.is_symlink():
-            self.report({"ERROR"}, "CLI 输出不能是符号链接")
+            self.report({"ERROR"}, "后台日志路径不能是符号链接")
             return {"CANCELLED"}
         try:
             return bpy.ops.wm.path_open(filepath=str(path))
@@ -1144,11 +1153,8 @@ class RBW_OT_open_cli_log(bpy.types.Operator):
 
 class RBW_OT_resume(bpy.types.Operator):
     bl_idname = "rbw.resume_batch"
-    bl_label = "请求 CLI 恢复"
-    bl_description = (
-        "通过所选 PowerShell 启动器请求 CLI 恢复批次；"
-        "运行中由 CLI 排他锁决定是否拒绝"
-    )
+    bl_label = "续跑并补算"
+    bl_description = "在后台从已保存的输入继续批渲染，保留已通过核验的帧"
 
     def execute(self, context):
         manager = context.window_manager
@@ -1158,26 +1164,23 @@ class RBW_OT_resume(bpy.types.Operator):
             state = _text(status.get("state"))
             if state not in RECOVERABLE_STATES:
                 raise ValueError(
-                    f"当前批次状态为 {LABELS.get(state, state or '未知')}，CLI 不能从该状态恢复"
+                    f"当前批次状态为「{LABELS.get(state, state or '未知')}」，无法续跑"
                 )
-            launcher_text = _text(getattr(manager, _launcher_property, ""))
-            if not launcher_text:
-                raise ValueError("选择与此批次配套的 blenderctl PowerShell 启动器")
-            launcher = Path(bpy.path.abspath(launcher_text)).resolve()
-            if not launcher.is_file() or launcher.suffix.casefold() != ".ps1":
-                raise ValueError("选择与此批次配套的 blenderctl PowerShell 启动器")
+            launcher = _launcher_file(manager)
+            if launcher is None:
+                raise ValueError("请在面板中选择此批次配套的启动器")
             jobs_root = _effective_jobs_root(manager, root)
             if jobs_root is None:
-                raise ValueError("无法推断 Jobs 根目录，请填写 Jobs 根目录")
+                raise ValueError("无法推断任务根目录，请在面板中指定")
             expected = jobs_root / "b" / root.name
             if os.path.normcase(str(expected.resolve())) != os.path.normcase(str(root.resolve())):
-                raise ValueError("Jobs 根目录与所选批次不匹配")
+                raise ValueError("任务根目录与所选批次不匹配")
             pwsh = shutil.which("pwsh")
             if pwsh is None:
                 raise ValueError("找不到 PowerShell 7（pwsh）")
             log_path = root / CLI_LOG_NAME
             if log_path.is_symlink():
-                raise ValueError("CLI 输出不能是符号链接")
+                raise ValueError("后台日志路径不能是符号链接")
             stamp = time.strftime("%Y-%m-%d %H:%M:%S")
             with log_path.open("ab") as log:
                 log.write(f"\n=== {stamp} · render batch resume {root.name} ===\n".encode("utf-8"))
@@ -1213,9 +1216,9 @@ class RBW_OT_resume(bpy.types.Operator):
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         if state == "running":
-            self.report({"INFO"}, "已提交 CLI 恢复检查；若被锁拒绝，请查看 CLI 输出")
+            self.report({"INFO"}, "已提交续跑检查，可在后台日志确认结果")
         else:
-            self.report({"INFO"}, "已提交 CLI 恢复/重试请求；结果以 CLI 输出和 status.json 为准")
+            self.report({"INFO"}, "已提交续跑，可在批次监控中查看结果")
         return {"FINISHED"}
 
 
@@ -1277,36 +1280,6 @@ class RBW_OT_scan_current_project(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class RBW_PT_batch_status(bpy.types.Panel):
-    bl_idname = "RBW_PT_batch_status"
-    bl_label = "渲染批次"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "渲染批次"
-
-    def draw(self, context):
-        try:
-            self._draw(context)
-        except Exception as error:
-            self.layout.label(text=f"面板绘制失败: {str(error)[:160]}", icon="ERROR")
-
-    def _draw(self, context):
-        layout = self.layout
-        manager = context.window_manager
-        directory = _text(getattr(manager, _directory_property, ""))
-        ready = _cached.get("input") == directory
-        cache = _cached if ready else _empty_cache(directory)
-        _draw_current_project(layout, context, cache)
-        layout.separator()
-        _draw_controls(layout, manager)
-        if not directory:
-            return
-        if not ready:
-            layout.label(text="批次目录已更改；点击“刷新状态”读取。", icon="INFO")
-            return
-        _draw_batch(layout, context, cache)
-
-
 _CLASSES = (
     RBW_OT_refresh,
     RBW_OT_open_artifact,
@@ -1314,11 +1287,12 @@ _CLASSES = (
     RBW_OT_open_cli_log,
     RBW_OT_resume,
     RBW_OT_scan_current_project,
-    RBW_PT_batch_status,
 )
 
 
 def register():
+    from . import ui
+
     setattr(
         bpy.types.WindowManager,
         _directory_property,
@@ -1343,7 +1317,7 @@ def register():
         bpy.types.WindowManager,
         _jobs_root_property,
         StringProperty(
-            name="Jobs 根目录（可选）",
+            name="任务根目录（可选）",
             description="包含 b 子目录的 blenderctl jobs 目录；留空时从所选批次推断",
             subtype="DIR_PATH",
             options={"SKIP_SAVE"},
@@ -1351,14 +1325,18 @@ def register():
     )
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
+    ui.register()
     if not bpy.app.background and not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=0.5, persistent=True)
 
 
 def unregister():
+    from . import ui
+
     global _cached
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
+    ui.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
     for name in (_directory_property, _launcher_property, _jobs_root_property):

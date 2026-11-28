@@ -17,6 +17,15 @@
 3. **锁定私有 Drive 目录**：使用用户指定或获准创建的私有 Drive 文件夹。核对账号、文件夹 ID、共享权限（含继承）、读写能力与剩余空间，把所有输入、检查点和结果读写限定在获准目录内。
 4. **按需启用工具**：只启用本批实际需要的最少工具（运行时创建/读取/释放、会话创建、代码执行）。当前会话只暴露只读工具时，可从项目根以独立 Codex CLI `app-server --listen stdio://` 临时配置 `mcp_servers.colab-render.enabled_tools`，先跑 `mcpServerStatus/list` 核对 schema，再用 `mcpServer/tool/call` 调度。
 
+## 正式批次的机型与实机试渲
+
+- **选机**：Colab 正式批次默认使用 NVIDIA L4 或经实际渲染验证的更高档 GPU，并配高 RAM 运行时。MCP 规格标签用于筛选候选。所需规格不可分配时，保留已验证的检查点并报告可用档位，禁止静默降级到标准 T4。
+- **核对可用资源**：在实际执行渲染的运行时用 `nvidia-smi` 记录 GPU 型号、显存总量和可用显存。读 `/proc/meminfo` 的 `MemTotal`、`MemAvailable`，同时检查渲染进程的 cgroup 及上级容器的当前用量和限额，例如 cgroup v2 的 `memory.current`、`memory.max`。按主机可用 RAM 和有限额的各级剩余额度取最小值。
+- **同机试渲**：用正式分辨率、采样、降噪和缓存冷启动高负载镜头，连续渲 2–3 帧，验证实际 GPU 后端、输出和耗时。记录主机 RAM 和显存峰值及余量，核对本地磁盘余量和帧写盘、打包、上传并发对 I/O 与内存的影响，再确定分段和并发数。
+- **处理 OOM**：用 Linux 内核 OOM 记录或 cgroup `memory.events` 中 `oom`、`oom_kill` 的计数变化判断主机或容器内存问题，用 CUDA/OptiX 显存分配错误和实际显存读数判断 GPU 显存瓶颈。单凭退出码或断线无法判定。先把已验分段及检查点持久化并读回校验，再按瓶颈换更大主机 RAM 或显存的运行时，保持已锁定的画质设置并重跑同机试渲。
+
+Unit 5 的技术镜头在约 12,975 MiB 主机 RAM 的标准 T4 上两次触发主机 OOM。换到实测主机 RAM 54,229 MiB、显存 23,034 MiB 的 L4 后，BD07 连续 3 帧通过。各批次的余量由自身重镜头实测决定。
+
 ## 传输路线：优先挂载，受限时走文件侧栏
 
 - **常规路线（Drive 挂载）**：授权挂载可用时，Notebook 直接把 Blender 缓存、分段检查点和结果写进指定私有 Drive 目录，并在运行时本地盘执行渲染。复用已有 Blender 缓存前先校验 SHA256；缓存缺失时从官方源下载并校验后再用。
@@ -24,7 +33,7 @@
   1. 上传已校验的输入或恢复 ZIP，在 `/content` 下隔离解包。
   2. 用 Notebook 内的 `colab_environment.py` 依次运行 `bootstrap`、`render --stage preview`、`render --stage final`，全组齐备后运行 `review --stage final`。分段执行用 `--shot` 和 `--frames` 指定。
   3. 打包输入、请求、`checkpoints/` 和已出片的 `delivery/`，闭合 ZIP 后算出 SHA256，经文件侧栏取回并存入私有 Drive 的 `checkpoints/`，记录 Drive 文件 ID、字节数与 SHA256。
-  4. 换机恢复时，先从连接器按文件 ID 取回原始字节、落盘校验 SHA256，再上传到新运行时，按同一版本、设备和设置继续，核对每段的 `reused`、`rendered` 与 `missing`。
+  4. 换机恢复时，先从连接器按文件 ID 取回原始字节、落盘校验 SHA256，再上传到新运行时。沿用 Blender 版本和已锁定的渲染及降噪设置，核实新 GPU 和执行后端兼容，核对每段的 `reused`、`rendered` 与 `missing`。
 
 使用运行时文件接口传输数据时，单次 PUT 控制在 50 MB 以内，超过限制的文件按官方分块契约处理。代理认证令牌只在进程内按有效期刷新。
 
