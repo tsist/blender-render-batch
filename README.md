@@ -35,4 +35,15 @@ GPL-3.0-or-later. The local runner incorporates code from [blenderctl](https://g
 
 `python3 batch_cli.py --blender /absolute/path/to/blender --jobs-dir /absolute/private/jobs render batch preflight --manifest /absolute/path/to/batch.json`
 
-该命令只适用于本机可信项目和自有工作目录。它复制清单列出的文件到新的私有目录，核对预期 SHA-256，再以离线 Blender 重新打开副本，检查场景、视图层、相机、帧域和源设置。成功回执的 `render_started` 为 `false`。文件发布不覆盖已有目标；源文件中途更换则拒绝。Linux 快照不提供 Windows 独占写入保护；不检查未列出的外链，不接受模拟缓存回执，不能续跑预检产物。Linux 本地 submit/resume 仍不支持；预检通过不代表设备、视频编码或整批渲染已通过。
+该命令只适用于本机可信项目和自有工作目录。它复制清单列出的文件到新的私有目录，核对预期 SHA-256，再以离线 Blender 重新打开副本，检查场景、视图层、相机、帧域和源设置。成功回执的 `render_started` 为 `false`。文件发布不覆盖已有目标；源文件中途更换则拒绝。Linux 快照不提供 Windows 独占写入保护；不检查未列出的外链，不接受模拟缓存回执，预检作业支持中断后整份重查，不复用旧尝试里的部分结果。Linux 本地生产 submit/resume 仍不支持；预检通过不代表设备、视频编码或整批渲染已通过。
+
+为长预检加上 `--job-id shot-check`，即可在另一个终端通过同一个
+`--jobs-dir` 执行 `render batch preflight-status shot-check`、
+`preflight-cancel shot-check`，或在预检已中断后执行
+`preflight-resume shot-check`。取消只作用于这个**输入检查**。
+续查按原清单哈希重新复制并打开输入。一个作业同时只允许一个预检写入者；
+只有最终的 `preflight.json` 回执表示成功。第一次调用及续查都在前台运行。
+只用本机可信且私有的目录、支持 flock、硬链接和 `renameat2(RENAME_NOREPLACE)` 的本地文件系统。
+在登记目录前中断时可用同名重新提交。若登记完成后中断，可按同名续查。登记前中断可能保留
+不参与任务记录的隐藏暂存目录 `.preflight-init-*`。该流程不提供
+敌对同账户写入隔离、断电持久化保证或生产渲染子进程树的资源限制。
