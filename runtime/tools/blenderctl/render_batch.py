@@ -45,6 +45,8 @@ def check_disk(directory, reserve, additional, *, ran_out=False):
 def register_parser(render_actions):
     actions = render_actions.add_parser("batch", help="ordered shots, review video and render receipts")
     sub = actions.add_subparsers(dest="batch_action", required=True)
+    preflight = sub.add_parser("preflight", help="Linux only: check trusted local files without submitting a render")
+    preflight.add_argument("--manifest", type=Path, required=True)
     submit = sub.add_parser("submit", help="freeze the inputs and start a local batch")
     submit.add_argument("--manifest", type=Path, required=True)
     submit.add_argument("--ffmpeg", type=Path, required=True)
@@ -147,7 +149,7 @@ def normalize_batch(data):
     return data
 
 
-def copy_verified(source, target, expected):
+def copy_verified(source, target, expected, *, reader=FileGuard):
     if target.exists():
         if digest(target) != expected:
             raise Failure("CONFLICT", f"Existing copy differs from the frozen input: {target}")
@@ -156,7 +158,7 @@ def copy_verified(source, target, expected):
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".copy-{uuid.uuid4().hex}.tmp")
     try:
-        with FileGuard(source) as guard, temporary.open("xb") as dest:
+        with temporary.open("xb") as dest, reader(source) as guard:
             for block in guard.chunks():
                 dest.write(block)
                 made_hash.update(block)
@@ -164,8 +166,7 @@ def copy_verified(source, target, expected):
             os.fsync(dest.fileno())
         if made_hash.hexdigest() != expected:
             raise Failure("CONFLICT", f"Input changed before freezing: {source}")
-        # Link on the same volume publishes completed bytes without replacing
-        # a destination that appeared while the input was being copied.
+        # Publish completed bytes without replacing an intervening destination.
         os.link(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -230,6 +231,38 @@ def freeze_inputs(shot, shot_dir, batch, reserve):
     return {**file, "resources": copied}, cache
 
 
+def linux_preflight(args, directory):
+    """Only materialize a fresh private snapshot. Never start the render pipeline."""
+    require(sys.platform == "linux", "This preflight is for trusted local Linux inputs")
+    from tempfile import mkdtemp
+    from render_batch_linux import guarded_snapshot
+
+    manifest = normalize_batch(read_json(args.manifest))
+    require(not any("cache_manifest" in shot for shot in manifest["shots"]),
+            "Linux preflight does not qualify simulation-cache receipts")
+    directory.mkdir(parents=True, exist_ok=True)
+    batch = Path(mkdtemp(prefix="preflight-", dir=directory))
+    results = []
+    for shot in manifest["shots"]:
+        destination = batch / ("s-" + shot["id"])
+        project, resources, _, _ = input_files(shot, destination)
+        try:
+            check_disk(batch, manifest["min_free_mb"], sum(p.stat().st_size for p, _, _ in [project, *resources]))
+        except DiskPaused as exc:
+            raise Failure("RESOURCE_LIMIT", str(exc)) from exc
+        copies = []
+        for source, target, expected in [project, *resources]:
+            require(not os.path.lexists(target), "Duplicate Linux preflight destination")
+            copies.append(copy_verified(source, target, expected, reader=guarded_snapshot))
+        config = {"blender": str(absolute_file(args.blender.resolve())), "manifest": manifest}
+        captured = probe_source({**copies[0], "resources": copies[1:]}, None, shot, destination, config)
+        results.append({"id": shot["id"], "copies": copies, "blender_build": captured["build"]})
+    result = {"state": "inputs_verified", "render_started": False, "shots": results}
+    atomic_json(batch / "preflight.json", result)
+    return envelope("render.batch.preflight", batch.name, result,
+                    artifacts={"preflight": str(batch / "preflight.json")})
+
+
 def probe_source(files, cache, shot, shot_dir, config):
     request = shot_dir / "source-probe.json"
     atomic_json(request, {**files, "cache": cache, "shot": shot, "fps": 24, "delivery_aspect": [1920, 1080]})
@@ -238,7 +271,7 @@ def probe_source(files, cache, shot, shot_dir, config):
             "--python", str(CLI_DIR / "render_batch_probe.py"), "--", str(request)]
     with (shot_dir / "source-probe.log").open("wb") as log:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=180,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if done.returncode:
         summary = (shot_dir / "source-probe.log").read_bytes()[-4096:].decode("utf-8", "replace").strip()
         raise Failure("VALIDATION_FAILED", "Source preflight failed. " + summary)
@@ -837,6 +870,9 @@ def status_snapshot(batch):
 def dispatch(args):
     require(not args.compact and not args.full, "Batch status already has a bounded public projection")
     directory = args.jobs_dir.resolve() / "b"
+    if args.batch_action == "preflight":
+        require(not args.background, "Preflight does not start a background process")
+        return linux_preflight(args, args.jobs_dir.resolve() / "preflight")
     if args.batch_action == "submit":
         batch, status = submit(args, directory)
     else:

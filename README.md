@@ -30,3 +30,9 @@ The 1920×1080, 24 fps SDR profile produces lossless PNG frames and a BT.709 H.2
 ## License
 
 GPL-3.0-or-later. The local runner incorporates code from [blenderctl](https://github.com/tsist/blenderctl). See [LICENSE](LICENSE) and [NOTICE](NOTICE.md).
+
+### Linux：先检查批次输入（不渲染）
+
+`python3 batch_cli.py --blender /absolute/path/to/blender --jobs-dir /absolute/private/jobs render batch preflight --manifest /absolute/path/to/batch.json`
+
+该命令只适用于本机可信项目和自有工作目录。它复制清单列出的文件到新的私有目录，核对预期 SHA-256，再以离线 Blender 重新打开副本，检查场景、视图层、相机、帧域和源设置。成功回执的 `render_started` 为 `false`。文件发布不覆盖已有目标；源文件中途更换则拒绝。Linux 快照不提供 Windows 独占写入保护；不检查未列出的外链，不接受模拟缓存回执，不能续跑预检产物。Linux 本地 submit/resume 仍不支持；预检通过不代表设备、视频编码或整批渲染已通过。
