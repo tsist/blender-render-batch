@@ -47,6 +47,9 @@ def register_parser(render_actions):
     sub = actions.add_subparsers(dest="batch_action", required=True)
     preflight = sub.add_parser("preflight", help="Linux only: check trusted local files without submitting a render")
     preflight.add_argument("--manifest", type=Path, required=True)
+    preflight.add_argument("--job-id", help="optional caller-chosen name for a controllable preflight")
+    for control in ("status", "cancel", "resume"):
+        sub.add_parser("preflight-" + control, help=control + " a Linux input check (never a render)").add_argument("job_id")
     submit = sub.add_parser("submit", help="freeze the inputs and start a local batch")
     submit.add_argument("--manifest", type=Path, required=True)
     submit.add_argument("--ffmpeg", type=Path, required=True)
@@ -149,7 +152,7 @@ def normalize_batch(data):
     return data
 
 
-def copy_verified(source, target, expected, *, reader=FileGuard):
+def copy_verified(source, target, expected, *, reader=FileGuard, checkpoint=None):
     if target.exists():
         if digest(target) != expected:
             raise Failure("CONFLICT", f"Existing copy differs from the frozen input: {target}")
@@ -160,6 +163,8 @@ def copy_verified(source, target, expected, *, reader=FileGuard):
     try:
         with temporary.open("xb") as dest, reader(source) as guard:
             for block in guard.chunks():
+                if checkpoint is not None:
+                    checkpoint()
                 dest.write(block)
                 made_hash.update(block)
             dest.flush()
@@ -231,19 +236,12 @@ def freeze_inputs(shot, shot_dir, batch, reserve):
     return {**file, "resources": copied}, cache
 
 
-def linux_preflight(args, directory):
+def preflight_attempt(manifest, blender, batch, checkpoint, run_probe):
     """Only materialize a fresh private snapshot. Never start the render pipeline."""
-    require(sys.platform == "linux", "This preflight is for trusted local Linux inputs")
-    from tempfile import mkdtemp
     from render_batch_linux import guarded_snapshot
-
-    manifest = normalize_batch(read_json(args.manifest))
-    require(not any("cache_manifest" in shot for shot in manifest["shots"]),
-            "Linux preflight does not qualify simulation-cache receipts")
-    directory.mkdir(parents=True, exist_ok=True)
-    batch = Path(mkdtemp(prefix="preflight-", dir=directory))
     results = []
     for shot in manifest["shots"]:
+        checkpoint()
         destination = batch / ("s-" + shot["id"])
         project, resources, _, _ = input_files(shot, destination)
         try:
@@ -253,24 +251,22 @@ def linux_preflight(args, directory):
         copies = []
         for source, target, expected in [project, *resources]:
             require(not os.path.lexists(target), "Duplicate Linux preflight destination")
-            copies.append(copy_verified(source, target, expected, reader=guarded_snapshot))
-        config = {"blender": str(absolute_file(args.blender.resolve())), "manifest": manifest}
-        captured = probe_source({**copies[0], "resources": copies[1:]}, None, shot, destination, config)
+            checkpoint()
+            copies.append(copy_verified(source, target, expected, reader=guarded_snapshot, checkpoint=checkpoint))
+        config = {"blender": blender, "manifest": manifest}
+        captured = probe_source({**copies[0], "resources": copies[1:]}, None, shot, destination, config, run_probe=run_probe)
         results.append({"id": shot["id"], "copies": copies, "blender_build": captured["build"]})
-    result = {"state": "inputs_verified", "render_started": False, "shots": results}
-    atomic_json(batch / "preflight.json", result)
-    return envelope("render.batch.preflight", batch.name, result,
-                    artifacts={"preflight": str(batch / "preflight.json")})
+    return {"state": "inputs_verified", "render_started": False, "shots": results}
 
 
-def probe_source(files, cache, shot, shot_dir, config):
+def probe_source(files, cache, shot, shot_dir, config, *, run_probe=subprocess.run):
     request = shot_dir / "source-probe.json"
     atomic_json(request, {**files, "cache": cache, "shot": shot, "fps": 24, "delivery_aspect": [1920, 1080]})
     argv = [config["blender"], "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
             "--threads", str(config["manifest"]["cpu_threads"]), files["file"], "--python-exit-code", "49",
             "--python", str(CLI_DIR / "render_batch_probe.py"), "--", str(request)]
     with (shot_dir / "source-probe.log").open("wb") as log:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=180,
+        done = run_probe(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=180,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if done.returncode:
         summary = (shot_dir / "source-probe.log").read_bytes()[-4096:].decode("utf-8", "replace").strip()
@@ -870,9 +866,14 @@ def status_snapshot(batch):
 def dispatch(args):
     require(not args.compact and not args.full, "Batch status already has a bounded public projection")
     directory = args.jobs_dir.resolve() / "b"
-    if args.batch_action == "preflight":
-        require(not args.background, "Preflight does not start a background process")
-        return linux_preflight(args, args.jobs_dir.resolve() / "preflight")
+    if args.batch_action.startswith("preflight"):
+        require(sys.platform == "linux", "This preflight is for trusted local Linux inputs")
+        require(not args.background, "Run preflight in the foreground or a managed shell")
+        from render_batch_preflight_jobs import dispatch_preflight
+        return dispatch_preflight(args, args.jobs_dir.resolve() / "preflight", preflight_attempt,
+                                  normalize_batch, absolute_file)
+    if sys.platform == "linux" and args.batch_action in {"resume", "cancel"}:
+        raise Failure("UNSUPPORTED", "Cannot control Windows render jobs from Linux; use preflight controls only")
     if args.batch_action == "submit":
         batch, status = submit(args, directory)
     else:
