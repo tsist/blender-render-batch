@@ -81,3 +81,18 @@ CLI 与 Blender 侧栏「渲染批次」面板共用批次目录下的 `status.j
 Cycles 的渲染设备与降噪设备分别核对。采用 `settings: "source"` 时，先在工作副本确认 `cycles.denoiser` 与 `cycles.denoising_use_gpu`，再冻结工程 SHA256。试渲时对照报告中的设备与降噪设置回读，结合渲染、降噪阶段的日志及 GPU 监控确认实际路径和显存峰值。设置回读只证明配置生效，监控缺失时注明证据范围。
 
 要沉淀成新的可复用预设时，在同一片段、相同硬件与设置下多次测速，并打开原尺寸终稿和连续播放视频对照画质，经用户认可后再把预设写进 `presets/` 目录。
+
+### Linux 本地 CPU 帧序列（预览功能，不等价于完整影片）
+需要发行包中的 `batch_cli.py`、便携版原生 Blender、Python + Pillow，以及可用的 bubblewrap
+用户/PID/挂载命名空间。先核 `render batch submit --help`。仅对允许真实渲染的项目显式指定
+`--linux-frames-only --linux-job-id <16位十六进制>`；变更通知和进度通过同一个 jobs-dir 的
+`status/wait/cancel/resume` 取得。源工程相对依赖各自列出 SHA，不导入其他设备上的缓存。
+绑定过的帧与收据同时出现才算该帧提交，不能把单独的 frame.png、预检成功或合成测试图当成实渲交付。
+仅支持 CPU 帧序列；H.264、失败占位、GPU、后台提交和实际画质单独验收。
+
+有本地编码预算和渲染授权时，可将 `--linux-frames-only` 换成 `--linux-cpu-review`，并填写
+`--ffmpeg`、`--ffprobe` 的规范绝对路径。短批（总正式帧 ≤128、每次编码 PNG 总额 ≤256 MiB）
+会用单独的隔离子进程生成各镜及全片审片，复核 24 fps 时间戳、H.264 / SDR BT.709 和全视频解码。
+审片路径从回执的 review 字段取。超限、缺帧或工具不匹配时保留帧，不出伪占位、不报告完整交付。
+同一 jobs-dir 同时只接待一个 CPU 帧作业；另一作业发现执行槽已占用会立即报冲突并保留已冻结输入，
+等当前批次结束再 resume，不会悄悄进入无上限的后台队列。
