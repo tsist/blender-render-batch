@@ -52,8 +52,13 @@ def register_parser(render_actions):
         sub.add_parser("preflight-" + control, help=control + " a Linux input check (never a render)").add_argument("job_id")
     submit = sub.add_parser("submit", help="freeze the inputs and start a local batch")
     submit.add_argument("--manifest", type=Path, required=True)
-    submit.add_argument("--ffmpeg", type=Path, required=True)
-    submit.add_argument("--ffprobe", type=Path, required=True)
+    if sys.platform == "linux":
+        linux_output = submit.add_mutually_exclusive_group()
+        linux_output.add_argument("--linux-frames-only", action="store_true", help="opt in to local CPU frame sequences; no review movie")
+        linux_output.add_argument("--linux-cpu-review", action="store_true", help="local CPU frame sequences and bounded H.264 reviews")
+        submit.add_argument("--linux-job-id", help="16 lowercase hexadecimal digits for a foreground job")
+    submit.add_argument("--ffmpeg", type=Path, required=sys.platform != "linux")
+    submit.add_argument("--ffprobe", type=Path, required=sys.platform != "linux")
     sub.add_parser("status", help="read the same record as the Blender panel").add_argument("batch_id")
     wait = sub.add_parser("wait", help="wait for terminal status or a bounded progress snapshot")
     wait.add_argument("batch_id")
@@ -872,6 +877,12 @@ def dispatch(args):
         from render_batch_preflight_jobs import dispatch_preflight
         return dispatch_preflight(args, args.jobs_dir.resolve() / "preflight", preflight_attempt,
                                   normalize_batch, absolute_file)
+    if sys.platform == "linux":
+        linux_root = args.jobs_dir.resolve() / "linux-frames"
+        name = getattr(args, "batch_id", "")
+        if getattr(args, "linux_frames_only", False) or getattr(args, "linux_cpu_review", False) or (BATCH_ID.fullmatch(name) and (linux_root / name).is_dir()):
+            from render_batch_linux_frames import dispatch_frames
+            return dispatch_frames(args, linux_root)
     if sys.platform == "linux" and args.batch_action in {"resume", "cancel"}:
         raise Failure("UNSUPPORTED", "Cannot control Windows render jobs from Linux; use preflight controls only")
     if args.batch_action == "submit":
