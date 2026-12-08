@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 import bpy
-from bpy.props import StringProperty
+from bpy.props import BoolProperty, StringProperty
 
 LABELS = {
     "queued": "排队",
@@ -27,10 +28,28 @@ RECOVERABLE_STATES = frozenset({"running", "paused", "partial", "failed"})
 _directory_property = "render_batch_directory"
 _launcher_property = "render_batch_launcher"
 _jobs_root_property = "render_batch_jobs_root"
+_linux_python = "render_batch_linux_python"
+_linux_enabled = "render_batch_linux_cpu_review"
+
+def _linux_selected(manager):
+    if not getattr(manager, _linux_enabled, False):
+        raise ValueError("请先在渲染批次面板明确启用 Linux 本地 CPU 审片")
+    from .linux_panel import program
+    return program(getattr(manager, _linux_python, ""))
+
+def _launch_meta(root):
+    if sys.platform == "linux" and root.parent.name == "linux-frames":
+        return root / "request.json"
+    return root / "launch.json"
 
 
 def _launcher_file(manager):
     value = getattr(manager, _launcher_property, "").strip()
+    if sys.platform == "linux":
+        if not value or not Path(value).is_absolute():
+            return None
+        candidate = Path(value).resolve()
+        return candidate if candidate.is_file() and candidate.name == "batch_cli.py" else None
     if value:
         candidate = Path(bpy.path.abspath(value)).resolve()
         return candidate if candidate.is_file() and candidate.suffix.lower() == ".ps1" else None
@@ -179,6 +198,23 @@ def read_batch_status(directory):
         warnings.append("status.json 的 state 不是字符串")
 
     raw_shots = data.get("shots")
+    if raw_shots is None and data.get("backend") == "linux-cpu-frames/1" and root.parent.name == "linux-frames":
+        launch = read_batch_launch(root)
+        left = _non_negative_int(data.get("verified_frames")) or 0
+        raw_shots = []
+        for requested in launch["shots"]:
+            total = 2 * (requested["frame_end"] - requested["frame_start"] + 1)
+            count = min(left, total)
+            left -= count
+            ident = requested["id"]
+            row = {"id": ident, "total_frames": total, "completed_frames": count,
+                   "state": "completed" if data.get("state") == "completed" else
+                            data.get("state", "queued") if data.get("shot") == ident else "queued"}
+            for phase in ("preview", "final"):
+                video = root / "movies" / "shots" / ident / phase / "review.mp4"
+                if video.is_file() and video.resolve().is_relative_to(root):
+                    row[phase] = str(video.relative_to(root))
+            raw_shots.append(row)
     if raw_shots is None:
         warnings.append("status.json 缺少 shots，无法显示镜头进度")
         raw_shots = []
@@ -227,7 +263,7 @@ def read_batch_status(directory):
 def read_batch_launch(directory):
     """Read launch.json's requested shots without requiring every optional field."""
     root = batch_directory(str(directory) if directory is not None else "")
-    path = root / "launch.json"
+    path = _launch_meta(root)
     if not path.is_file():
         raise ValueError("此批次没有 launch.json，无法显示已提交请求")
     if path.is_symlink():
@@ -305,7 +341,7 @@ def read_batch_launch(directory):
 
 
 def _launch_for(root):
-    path = root / "launch.json"
+    path = _launch_meta(root)
     if not path.is_file():
         return None, "此批次没有 launch.json，无法显示已提交请求"
     if path.is_symlink():
@@ -472,7 +508,7 @@ def _effective_jobs_root(manager, batch_root=None):
             raise ValueError(f"Jobs 根目录无效: {error}") from error
         if not path.is_dir():
             raise ValueError("Jobs 根目录不存在")
-        return path.parent if path.name.casefold() == "b" else path
+        return path.parent if path.name.casefold() in {"b", "linux-frames"} else path
     if batch_root is None:
         raw_batch = getattr(manager, _directory_property, "")
         if isinstance(raw_batch, str) and raw_batch.strip():
@@ -480,7 +516,7 @@ def _effective_jobs_root(manager, batch_root=None):
                 batch_root = batch_directory(raw_batch)
             except (OSError, ValueError, RuntimeError):
                 batch_root = None
-    if batch_root is not None and batch_root.parent.name.casefold() == "b":
+    if batch_root is not None and batch_root.parent.name.casefold() in {"b", "linux-frames"}:
         return batch_root.parent.parent
     return None
 
@@ -489,7 +525,7 @@ def find_latest_project_batch(jobs_root, filepath):
     project_key = _project_key(filepath)
     if project_key is None:
         raise ValueError("当前工程尚未保存，无法扫描批次")
-    b_directory = Path(jobs_root) / "b"
+    b_directory = Path(jobs_root) / ("linux-frames" if sys.platform == "linux" else "b")
     if not b_directory.is_dir():
         raise ValueError("Jobs 根目录下没有 b 子目录")
 
@@ -509,7 +545,7 @@ def find_latest_project_batch(jobs_root, filepath):
                 except OSError:
                     continue
                 path = Path(entry.path)
-                launch_path = path / "launch.json"
+                launch_path = _launch_meta(path)
                 if launch_path.is_symlink():
                     continue
                 try:
@@ -1172,11 +1208,19 @@ class RBW_OT_resume(bpy.types.Operator):
             jobs_root = _effective_jobs_root(manager, root)
             if jobs_root is None:
                 raise ValueError("无法推断任务根目录，请在面板中指定")
-            expected = jobs_root / "b" / root.name
+            linux = sys.platform == "linux"
+            if linux and (status.get("backend") != "linux-cpu-frames/1" or root.parent.name != "linux-frames"):
+                raise ValueError("Linux 面板仅恢复当前 Linux 后端生成的批次")
+            expected = jobs_root / ("linux-frames" if linux else "b") / root.name
             if os.path.normcase(str(expected.resolve())) != os.path.normcase(str(root.resolve())):
                 raise ValueError("任务根目录与所选批次不匹配")
+            if linux:
+                from . import ui
+                ui.start_linux_resume(context, root, jobs_root, launcher, _linux_selected(manager))
+                self.report({"INFO"}, "已启动本地 CPU 续跑检查，可在面板暂停或查看结果")
+                return {"FINISHED"}
             pwsh = shutil.which("pwsh")
-            if pwsh is None:
+            if not linux and pwsh is None:
                 raise ValueError("找不到 PowerShell 7（pwsh）")
             log_path = root / CLI_LOG_NAME
             if log_path.is_symlink():
@@ -1307,8 +1351,8 @@ def register():
         bpy.types.WindowManager,
         _launcher_property,
         StringProperty(
-            name="PowerShell 启动器",
-            description="配套的 blenderctl PowerShell 启动器（.ps1）",
+            name="批次 CLI" if sys.platform == "linux" else "PowerShell 启动器",
+            description="选择自有发行包的 batch_cli.py" if sys.platform == "linux" else "配套的 blenderctl PowerShell 启动器（.ps1）",
             subtype="FILE_PATH",
             options={"SKIP_SAVE"},
         ),
@@ -1323,6 +1367,11 @@ def register():
             options={"SKIP_SAVE"},
         ),
     )
+    if sys.platform == "linux":
+        setattr(bpy.types.WindowManager, _linux_python, StringProperty(
+            name="CLI Python 解释器", subtype="FILE_PATH", options={"SKIP_SAVE"}))
+        setattr(bpy.types.WindowManager, _linux_enabled, BoolProperty(
+            name="启用本地 CPU 短批审片（会渲帧）", default=False, options={"SKIP_SAVE"}))
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     ui.register()
@@ -1339,7 +1388,7 @@ def unregister():
     ui.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
-    for name in (_directory_property, _launcher_property, _jobs_root_property):
+    for name in (_directory_property, _launcher_property, _jobs_root_property, _linux_python, _linux_enabled):
         if hasattr(bpy.types.WindowManager, name):
             delattr(bpy.types.WindowManager, name)
     _launch_cache.clear()
