@@ -35,6 +35,16 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _linux_adapter():
+    # Blender executes this file as a script. Load only its package sibling;
+    # never resolve code from the project or the GUI job directory.
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("_render_batch_linux_panel", Path(__file__).resolve().with_name("linux_panel.py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _launch_prefix(request):
     return [
         request["pwsh"], "-NoProfile", "-NonInteractive", "-File", request["launcher"],
@@ -72,6 +82,9 @@ def _prepare(request, project):
     scene = bpy.data.scenes[request["scene"]]
     layer = scene.view_layers[request["layer"]]
     choices = request["settings"]
+    linux = sys.platform == "linux" and request.get("mode") == "linux-cpu-review"
+    if linux:
+        _linux_adapter().validate(scene, choices, request["shots"])
     if choices["engine"] != "SOURCE":
         scene.render.engine = choices["engine"]
     engine = scene.render.engine
@@ -134,6 +147,12 @@ def _prepare(request, project):
         "device": {"backend": "CPU" if engine == "CYCLES" else "GRAPHICS"},
         "delivery_profile": profile, "output_passes": passes, "compositor_enabled": choices["composite"],
     }
+    if linux:
+        # The Windows panel bundle supports extra delivery fields that the Linux
+        # short-review protocol does not accept. Never silently drop an enabled pass.
+        for key in ("delivery_profile","output_passes","compositor_enabled"):
+            del common[key]
+        width, height = 1920, 1080
     return {
         "version": "1.0", "backend": "local",
         "delivery": {"width": width, "height": height, "fps": [fps.numerator, fps.denominator],
@@ -160,6 +179,12 @@ def main(request_file):
             _write(result_path, {"ok": True, "state": "paused", "message": "已取消提交"})
             return
         _write(status_path, {"progress": 0.15, "detail": "提交批次并冻结输入"})
+        if sys.platform == "linux":
+            if request.get("mode") != "linux-cpu-review":
+                raise ValueError("Linux 面板未显式选择本地 CPU 审片")
+            _linux_adapter().supervise_submit(request, manifest_path, work, bpy.app.binary_path,
+                lambda row: _write(status_path, row), lambda row: _write(result_path, row))
+            return
         prefix = _launch_prefix(request)
         response = _invoke([*prefix[:-2], "--async", *prefix[-2:], "submit", "--manifest", str(manifest_path),
                             "--ffmpeg", request["ffmpeg"], "--ffprobe", request["ffprobe"]], log)

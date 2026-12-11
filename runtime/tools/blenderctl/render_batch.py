@@ -45,10 +45,20 @@ def check_disk(directory, reserve, additional, *, ran_out=False):
 def register_parser(render_actions):
     actions = render_actions.add_parser("batch", help="ordered shots, review video and render receipts")
     sub = actions.add_subparsers(dest="batch_action", required=True)
+    preflight = sub.add_parser("preflight", help="Linux only: check trusted local files without submitting a render")
+    preflight.add_argument("--manifest", type=Path, required=True)
+    preflight.add_argument("--job-id", help="optional caller-chosen name for a controllable preflight")
+    for control in ("status", "cancel", "resume"):
+        sub.add_parser("preflight-" + control, help=control + " a Linux input check (never a render)").add_argument("job_id")
     submit = sub.add_parser("submit", help="freeze the inputs and start a local batch")
     submit.add_argument("--manifest", type=Path, required=True)
-    submit.add_argument("--ffmpeg", type=Path, required=True)
-    submit.add_argument("--ffprobe", type=Path, required=True)
+    if sys.platform == "linux":
+        linux_output = submit.add_mutually_exclusive_group()
+        linux_output.add_argument("--linux-frames-only", action="store_true", help="opt in to local CPU frame sequences; no review movie")
+        linux_output.add_argument("--linux-cpu-review", action="store_true", help="local CPU frame sequences and bounded H.264 reviews")
+        submit.add_argument("--linux-job-id", help="16 lowercase hexadecimal digits for a foreground job")
+    submit.add_argument("--ffmpeg", type=Path, required=sys.platform != "linux")
+    submit.add_argument("--ffprobe", type=Path, required=sys.platform != "linux")
     sub.add_parser("status", help="read the same record as the Blender panel").add_argument("batch_id")
     wait = sub.add_parser("wait", help="wait for terminal status or a bounded progress snapshot")
     wait.add_argument("batch_id")
@@ -147,7 +157,7 @@ def normalize_batch(data):
     return data
 
 
-def copy_verified(source, target, expected):
+def copy_verified(source, target, expected, *, reader=FileGuard, checkpoint=None):
     if target.exists():
         if digest(target) != expected:
             raise Failure("CONFLICT", f"Existing copy differs from the frozen input: {target}")
@@ -156,16 +166,17 @@ def copy_verified(source, target, expected):
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".copy-{uuid.uuid4().hex}.tmp")
     try:
-        with FileGuard(source) as guard, temporary.open("xb") as dest:
+        with temporary.open("xb") as dest, reader(source) as guard:
             for block in guard.chunks():
+                if checkpoint is not None:
+                    checkpoint()
                 dest.write(block)
                 made_hash.update(block)
             dest.flush()
             os.fsync(dest.fileno())
         if made_hash.hexdigest() != expected:
             raise Failure("CONFLICT", f"Input changed before freezing: {source}")
-        # Link on the same volume publishes completed bytes without replacing
-        # a destination that appeared while the input was being copied.
+        # Publish completed bytes without replacing an intervening destination.
         os.link(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -230,15 +241,38 @@ def freeze_inputs(shot, shot_dir, batch, reserve):
     return {**file, "resources": copied}, cache
 
 
-def probe_source(files, cache, shot, shot_dir, config):
+def preflight_attempt(manifest, blender, batch, checkpoint, run_probe):
+    """Only materialize a fresh private snapshot. Never start the render pipeline."""
+    from render_batch_linux import guarded_snapshot
+    results = []
+    for shot in manifest["shots"]:
+        checkpoint()
+        destination = batch / ("s-" + shot["id"])
+        project, resources, _, _ = input_files(shot, destination)
+        try:
+            check_disk(batch, manifest["min_free_mb"], sum(p.stat().st_size for p, _, _ in [project, *resources]))
+        except DiskPaused as exc:
+            raise Failure("RESOURCE_LIMIT", str(exc)) from exc
+        copies = []
+        for source, target, expected in [project, *resources]:
+            require(not os.path.lexists(target), "Duplicate Linux preflight destination")
+            checkpoint()
+            copies.append(copy_verified(source, target, expected, reader=guarded_snapshot, checkpoint=checkpoint))
+        config = {"blender": blender, "manifest": manifest}
+        captured = probe_source({**copies[0], "resources": copies[1:]}, None, shot, destination, config, run_probe=run_probe)
+        results.append({"id": shot["id"], "copies": copies, "blender_build": captured["build"]})
+    return {"state": "inputs_verified", "render_started": False, "shots": results}
+
+
+def probe_source(files, cache, shot, shot_dir, config, *, run_probe=subprocess.run):
     request = shot_dir / "source-probe.json"
     atomic_json(request, {**files, "cache": cache, "shot": shot, "fps": 24, "delivery_aspect": [1920, 1080]})
     argv = [config["blender"], "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
             "--threads", str(config["manifest"]["cpu_threads"]), files["file"], "--python-exit-code", "49",
             "--python", str(CLI_DIR / "render_batch_probe.py"), "--", str(request)]
     with (shot_dir / "source-probe.log").open("wb") as log:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=180,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
+        done = run_probe(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=180,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if done.returncode:
         summary = (shot_dir / "source-probe.log").read_bytes()[-4096:].decode("utf-8", "replace").strip()
         raise Failure("VALIDATION_FAILED", "Source preflight failed. " + summary)
@@ -837,6 +871,20 @@ def status_snapshot(batch):
 def dispatch(args):
     require(not args.compact and not args.full, "Batch status already has a bounded public projection")
     directory = args.jobs_dir.resolve() / "b"
+    if args.batch_action.startswith("preflight"):
+        require(sys.platform == "linux", "This preflight is for trusted local Linux inputs")
+        require(not args.background, "Run preflight in the foreground or a managed shell")
+        from render_batch_preflight_jobs import dispatch_preflight
+        return dispatch_preflight(args, args.jobs_dir.resolve() / "preflight", preflight_attempt,
+                                  normalize_batch, absolute_file)
+    if sys.platform == "linux":
+        linux_root = args.jobs_dir.resolve() / "linux-frames"
+        name = getattr(args, "batch_id", "")
+        if getattr(args, "linux_frames_only", False) or getattr(args, "linux_cpu_review", False) or (BATCH_ID.fullmatch(name) and (linux_root / name).is_dir()):
+            from render_batch_linux_frames import dispatch_frames
+            return dispatch_frames(args, linux_root)
+    if sys.platform == "linux" and args.batch_action in {"resume", "cancel"}:
+        raise Failure("UNSUPPORTED", "Cannot control Windows render jobs from Linux; use preflight controls only")
     if args.batch_action == "submit":
         batch, status = submit(args, directory)
     else:

@@ -4,12 +4,13 @@
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 
-from . import _directory_property, _draw_batch, _draw_controls
+from . import _directory_property, _draw_batch, _draw_controls, _linux_selected, _linux_python, _linux_enabled
 from . import _draw_recovery, _jobs_root_property, _launcher_file, _launcher_property, _text, refresh
 from ._ui_kit import (
     BackgroundJobRunner, HUDManager, IconPack, SidebarDock, draw_brand_header, ensure_object_mode,
@@ -46,6 +47,14 @@ class RBW_PG_workbench(bpy.types.PropertyGroup):
 
 def _tools(manager):
     launcher = _launcher_file(manager)
+    if sys.platform == "linux":
+        python = _linux_selected(manager)
+        if launcher is None:
+            raise ValueError("请明确选择本机已验证发行包中的 batch_cli.py")
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            raise ValueError("Linux 审片需本机 FFmpeg 和 FFprobe")
+        return launcher, python, Path(ffmpeg).resolve(), Path(ffprobe).resolve()
     if launcher is None:
         raise ValueError("请在批次管理中选择项目的 blenderctl.ps1")
     pwsh = shutil.which("pwsh")
@@ -66,6 +75,36 @@ def _report(scene, message, kind):
     settings = getattr(scene, _PROPERTY)
     settings.last_report = message
     settings.last_report_kind = kind
+
+
+def start_linux_resume(context, batch, jobs, launcher, python):
+    """Keep recovery under the same cancellable, observable panel runner as submit."""
+    global _cancel_request
+    if _RUNNER.running:
+        raise ValueError("面板已有活跃批次")
+    from . import read_batch_launch
+    rows = read_batch_launch(batch)["shots"]
+    if not rows:
+        raise ValueError("找不到冻结的镜头清单")
+    parent = jobs / "gui-submissions"
+    parent.mkdir(parents=True, exist_ok=True)
+    job = Path(tempfile.mkdtemp(prefix="resume-", dir=parent))
+    request = {"launcher": str(launcher), "python": python, "blender": bpy.app.binary_path,
+               "jobs": str(jobs), "resume": batch.name,
+               "shots": [{"first": r["frame_start"], "last": r["frame_end"]} for r in rows]}
+    req = job / "request.json"
+    req.write_text(json.dumps(request), encoding="utf-8")
+    scene_name = context.scene.name
+    def done(ok, result):
+        refresh(str(batch))
+        scene = bpy.data.scenes.get(scene_name)
+        if scene is not None:
+            _report(scene, result.get("message") or result.get("error") or "续跑已结束",
+                    "WARN" if result.get("state") == "paused" else "OK" if ok else "ERROR")
+    _RUNNER.start([python,"-I",str(Path(__file__).with_name("linux_panel.py")),str(req)],
+                  label="Linux 续跑", status_file=job / "progress.json", result_file=job / "result.json",
+                  on_complete=done)
+    _cancel_request = job / "cancel"
 
 
 class RBW_OT_submit(bpy.types.Operator):
@@ -114,6 +153,11 @@ class RBW_OT_submit(bpy.types.Operator):
                 "jobs": str(jobs), "launcher": str(launcher), "pwsh": str(pwsh),
                 "ffmpeg": str(ffmpeg), "ffprobe": str(ffprobe),
             }
+            if sys.platform == "linux":
+                from .linux_panel import validate
+                request["mode"] = "linux-cpu-review"
+                request["python"] = request.pop("pwsh")
+                validate(scene, request["settings"], request["shots"])
             request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
             scene_name = scene.name
 
@@ -129,7 +173,7 @@ class RBW_OT_submit(bpy.types.Operator):
                     _report(target, result.get("message") or result.get("error") or "后台批渲染未返回结果", kind)
 
             _RUNNER.start(
-                [bpy.app.binary_path, "--background", "--factory-startup", "--offline-mode", str(snapshot),
+                [bpy.app.binary_path, "--background", "--factory-startup", "--offline-mode", *(["--disable-autoexec"] if sys.platform == "linux" else []), str(snapshot),
                  "--python-exit-code", "1", "--python", str(Path(__file__).with_name("batch_worker.py")),
                  "--", str(request_path)],
                 label="批渲染", status_file=status_path, result_file=result_path, on_complete=complete,
@@ -195,6 +239,10 @@ class RBW_PT_batch_status(bpy.types.Panel):
         props = prop_column(layout)
         props.prop(settings, "engine")
         props.prop(settings, "samples")
+        if sys.platform == "linux":
+            props.prop(manager, _launcher_property, text="batch_cli.py")
+            props.prop(manager, _linux_python, text="Python 解释器")
+            props.prop(manager, _linux_enabled)
         primary_button(layout, "rbw.submit_from_scene", "提交后台批渲",
                        icon_value=_ICONS.action_id("batch_submit"),
                        enabled=not _RUNNER.running and bool(scene.camera or (settings.scope == "SEQUENCE" and shots)))
