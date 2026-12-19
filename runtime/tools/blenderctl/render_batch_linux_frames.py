@@ -72,7 +72,8 @@ def initial(args, root):
     except ImportError as exc:
         raise Failure("UNSUPPORTED", "Linux verified frame publication needs Pillow") from exc
     fail(shutil.which("bwrap"), "Linux frame batches require bubblewrap", "UNSUPPORTED")
-    manifest = normalize_batch(read_json(args.manifest))
+    still = getattr(args, "linux_cpu_still", False)
+    manifest = normalize_batch(read_json(args.manifest), cpu_still=still)
     fail(all(s["device"] == {"backend": "CPU"} and "cache_manifest" not in s for s in manifest["shots"]),
          "This backend only accepts local CPU shots without simulation-cache manifests", "UNSUPPORTED")
     fail(30 <= args.timeout <= 86400, "Use a 30–86400 second timeout", "INVALID_REQUEST")
@@ -91,6 +92,8 @@ def initial(args, root):
                 copy_verified(inp, staged / "inputs" / s["id"] / name, sha, reader=guarded_snapshot)
         cfg = {"format": FORMAT, "manifest": manifest, "blender": str(blender), "binary_sha256": digest(blender),
                "implementation": implementation(), "timeout": args.timeout}
+        if still:
+            cfg["cpu_still"] = True
         if args.linux_cpu_review:
             fail(args.ffmpeg and args.ffprobe, "Review needs absolute --ffmpeg and --ffprobe paths", "INVALID_REQUEST")
             fail(sum(s["frame_end"] - s["frame_start"] + 1 for s in manifest["shots"]) <= MAX_FRAMES,
@@ -102,7 +105,7 @@ def initial(args, root):
             media_task(cfg, [], (0, 0), checkdir, lambda: None)
         atomic_json(staged / "request.json", cfg)
         atomic_json(staged / "status.json", {"batch_id": job_id, "backend": FORMAT, "state": "queued",
-                    "verified_frames": 0, "review": None, "outputs": ("frames and H.264" if cfg.get("encoders") else "frame sequences only")})
+                    "verified_frames": 0, "review": None, "outputs": ("one CPU Cycles still" if still else "frames and H.264" if cfg.get("encoders") else "frame sequences only")})
         owner = lock(staged / ".writer", True)
         owner.__enter__()
         try:
@@ -176,13 +179,18 @@ def execute(batch):
                 frozen = [(k, batch / "inputs" / shot["id"] / k, h) for k, h in bindings(shot)]
                 base = {"threads": cfg["manifest"]["cpu_threads"], "project": project,
                         "members": [name for name, _, _ in frozen], "shot": shot}
+                stages = STAGES
+                if cfg.get("cpu_still"):
+                    d = cfg["manifest"]["delivery"]
+                    base["cpu_still_samples"] = d["samples"]
+                    stages = (("still", (d["width"], d["height"])),)
                 checkpoint()
                 probe = Path(tempfile.mkdtemp(prefix="probe-", dir=attempt))
                 run(blender, frozen, {**base, "operation": "probe"}, probe, checkpoint, cfg["timeout"])
                 capture = read_json(probe / "identity.json")
                 fail(isinstance(capture.get("build"), str) and isinstance(capture.get("source_settings"), dict),
                      "Missing frozen probe identity")
-                for stage, size in STAGES:
+                for stage, size in stages:
                     phase_list = []
                     for frame in range(shot["frame_start"], shot["frame_end"] + 1):
                         checkpoint()

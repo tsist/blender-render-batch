@@ -36,10 +36,26 @@ scene = bpy.data.scenes[shot["scene"]]
 layer = scene.view_layers[shot["view_layer"]]
 camera = layer.objects.get(shot["camera"])
 start, end = shot["frame_start"], shot["frame_end"]
+still_samples = r.get("cpu_still_samples")
+still = still_samples is not None
+if still and (type(still_samples) is not int or not 1 <= still_samples <= 256
+             or start != end or shot["settings"] != "cycles_cpu_still"):
+    raise ValueError("Invalid explicit CPU still profile")
 if (not camera or camera.type != "CAMERA" or not scene.frame_start <= start <= end <= scene.frame_end
-    or scene.render.fps / scene.render.fps_base != 24
-    or scene.render.resolution_x * 9 != scene.render.resolution_y * 16):
+    or (not still and (scene.render.fps / scene.render.fps_base != 24
+        or scene.render.resolution_x * 9 != scene.render.resolution_y * 16))):
     raise ValueError("Scene, camera, range, frame rate or aspect does not meet this shot")
+if still:
+    scene.frame_set(start)
+    source_engine = scene.render.engine
+    # Only this opt-in profile changes the engine in this private Blender process.
+    # Evaluate its actual frame first; keep camera, view transform, resources and scene guards.
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = still_samples
+    scene.cycles.use_denoising = False
+    # Layer-specific sampling can otherwise override the declared per-pixel budget.
+    layer.samples = 0
 assert_source_preservable(scene, layer, camera, (start, end))
 source = capture_source(scene, layer)
 if (source["engine"] != "CYCLES" or scene.cycles.device != "CPU" or
@@ -47,10 +63,15 @@ if (source["engine"] != "CYCLES" or scene.cycles.device != "CPU" or
     source["effective"]["display_device"] != "sRGB"):
     raise ValueError("Linux frame worker accepts CPU Cycles with SDR/sRGB and no GPU denoising")
 identity = {"build": bpy.app.build_hash.decode(), "source_settings": source}
+if still:
+    identity["profile"] = {"name": "cycles_cpu_still", "saved_engine": source_engine,
+                           "effective_engine": scene.render.engine, "device": scene.cycles.device,
+                           "samples": scene.cycles.samples, "denoising": False}
 if r["operation"] == "frame":
     if identity != r["identity"]:
         raise ValueError("Frame worker settings differ from the frozen probe")
-    scene.frame_set(r["frame"])
+    if not still:
+        scene.frame_set(r["frame"])
     # SOURCE_V1 allows a compatible marker-selected camera, not arbitrary overrides.
     scene.camera = camera
     scene.render.resolution_x, scene.render.resolution_y = r["size"]

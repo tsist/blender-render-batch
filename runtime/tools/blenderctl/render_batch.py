@@ -56,6 +56,7 @@ def register_parser(render_actions):
         linux_output = submit.add_mutually_exclusive_group()
         linux_output.add_argument("--linux-frames-only", action="store_true", help="opt in to local CPU frame sequences; no review movie")
         linux_output.add_argument("--linux-cpu-review", action="store_true", help="local CPU frame sequences and bounded H.264 reviews")
+        linux_output.add_argument("--linux-cpu-still", action="store_true", help="one explicit CPU Cycles PNG; never changes the saved project")
         submit.add_argument("--linux-job-id", help="16 lowercase hexadecimal digits for a foreground job")
     submit.add_argument("--ffmpeg", type=Path, required=sys.platform != "linux")
     submit.add_argument("--ffprobe", type=Path, required=sys.platform != "linux")
@@ -106,13 +107,22 @@ def descriptor(data):
     return {"file": str(absolute_file(data["file"])), "expected_sha256": hash_text(data["expected_sha256"])}
 
 
-def normalize_batch(data):
+def normalize_batch(data, *, cpu_still=False):
     fields(data, required=("version", "backend", "shots", "delivery"),
            optional=("cpu_threads", "min_free_mb"))
     require(data["version"] == "1.0" and data["backend"] == "local", "This candidate accepts local batch 1.0")
-    delivery = fields(data["delivery"], required=("width", "height", "fps", "color", "review_codec"))
-    require(delivery == {"width": 1920, "height": 1080, "fps": [24, 1], "color": "SDR",
-                         "review_codec": "h264"}, "Initial delivery profile is 1920×1080 at 24 fps SDR H.264")
+    if cpu_still:
+        delivery = fields(data["delivery"], required=("width", "height", "samples", "format", "color"))
+        require(delivery["format"] == "PNG" and delivery["color"] == "SDR", "Use SDR PNG for a CPU still")
+        require(all(type(delivery[k]) is int and 16 <= delivery[k] <= 2048 for k in ("width", "height")),
+                "CPU still dimensions must each be 16–2048 pixels")
+        require(type(delivery["samples"]) is int and 1 <= delivery["samples"] <= 256,
+                "CPU still samples must be 1–256")
+        require(isinstance(data["shots"], list) and len(data["shots"]) == 1, "A CPU still needs exactly one shot")
+    else:
+        delivery = fields(data["delivery"], required=("width", "height", "fps", "color", "review_codec"))
+        require(delivery == {"width": 1920, "height": 1080, "fps": [24, 1], "color": "SDR",
+                             "review_codec": "h264"}, "Initial delivery profile is 1920×1080 at 24 fps SDR H.264")
     threads = data.get("cpu_threads", 8)
     require(type(threads) is int and 1 <= threads <= 8, "CPU threads must be from 1 to 8")
     min_free = data.get("min_free_mb", 4096)
@@ -131,12 +141,13 @@ def normalize_batch(data):
         require(project.suffix.lower() == ".blend", "Use a saved .blend file")
         shot["project"] = str(project)
         hash_text(shot["expected_sha256"])
-        require(shot["settings"] == "source", "Use the source settings profile")
+        require(shot["settings"] == ("cycles_cpu_still" if cpu_still else "source"), "Incorrect shot settings profile")
         for key in ("scene", "view_layer", "camera"):
             require(isinstance(shot[key], str) and 0 < len(shot[key]) <= 128, "Invalid scene, camera, or view layer")
         start, end = shot["frame_start"], shot["frame_end"]
         require(type(start) is int and type(end) is int and 1 <= start <= end <= 100000,
                 "Shot frame_start and frame_end must be positive and ordered")
+        require(not cpu_still or start == end, "A CPU still must have one frame")
         require(end - start + 1 <= MAX_SHOT_FRAMES,
                 f"The current runner supports at most {MAX_SHOT_FRAMES} frames per shot")
         device = fields(shot["device"], required=("backend",), optional=("id",))
@@ -880,7 +891,7 @@ def dispatch(args):
     if sys.platform == "linux":
         linux_root = args.jobs_dir.resolve() / "linux-frames"
         name = getattr(args, "batch_id", "")
-        if getattr(args, "linux_frames_only", False) or getattr(args, "linux_cpu_review", False) or (BATCH_ID.fullmatch(name) and (linux_root / name).is_dir()):
+        if getattr(args, "linux_cpu_still", False) or getattr(args, "linux_frames_only", False) or getattr(args, "linux_cpu_review", False) or (BATCH_ID.fullmatch(name) and (linux_root / name).is_dir()):
             from render_batch_linux_frames import dispatch_frames
             return dispatch_frames(args, linux_root)
     if sys.platform == "linux" and args.batch_action in {"resume", "cancel"}:
