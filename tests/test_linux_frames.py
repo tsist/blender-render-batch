@@ -161,6 +161,41 @@ class FrameFlow(unittest.TestCase):
                 self.assertEqual(json.loads(rc.read_text())[field],bad)
                 self.assertEqual((png.stat().st_ino,png.stat().st_mtime_ns,sha(png)),stat)
 
+    def still_request(self):
+        m = json.loads(self.manifest.read_text())
+        m["delivery"] = dict(width=96, height=64, samples=4, color="SDR", format="PNG")
+        m["shots"][0].update(frame_end=1, settings="cycles_cpu_still")
+        return m
+
+    def test_explicit_still_publishes_only_requested_size_and_frame(self):
+        before = sha(self.source)
+        self.manifest.write_text(json.dumps(self.still_request()))
+        a = [v if v != "--linux-frames-only" else "--linux-cpu-still" for v in self.submit]
+        code, result = self.public(*a)
+        self.assertEqual((code, result.get("error")), (0, None))
+        self.assertEqual(result["data"]["verified_frames"], 1)
+        receipts = list(self.batch.glob("frames/*/*/*/receipt.json"))
+        self.assertEqual(len(receipts), 1)
+        rec = json.loads(receipts[0].read_text())
+        self.assertEqual((rec["stage"], rec["frame"], rec["width"], rec["height"]), ("still", 1, 96, 64))
+        self.assertEqual(sha(self.source), before)
+        self.assertFalse(list(self.batch.rglob("*.mp4")))
+
+    def test_explicit_still_rejects_batch_contract_or_invalid_limits(self):
+        a = [v if v != "--linux-frames-only" else "--linux-cpu-still" for v in self.submit]
+        for key, val in (("samples", 257), ("samples", True), ("width", 0), ("height", 2049)):
+            m = self.still_request()
+            m["delivery"][key] = val
+            self.manifest.write_text(json.dumps(m))
+            self.assertNotEqual(self.public(*a)[0], 0)
+        m = self.still_request()
+        m["shots"][0]["frame_end"] = 2
+        self.manifest.write_text(json.dumps(m))
+        self.assertNotEqual(self.public(*a)[0], 0)
+        self.manifest.write_text(json.dumps(self.still_request()))
+        self.assertNotEqual(self.public(*self.submit)[0], 0)
+        self.assertFalse(self.batch.exists())
+
     def test_wrong_dependency_hash_no_job_or_frame(self):
         self.tex.write_bytes(b"changed")
         code,d = self.public(*self.submit)

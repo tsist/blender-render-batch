@@ -75,3 +75,16 @@ FFprobe 逐帧核对 24 fps 时间戳、画幅和 BT.709 标记，并以 FFmpeg 
 
 **Linux 插件面板**：在“渲染批次”中选择这份发行包的 `batch_cli.py` 和已装 Pillow 的本机 Python 解释器，然后显式勾选“启用本地 CPU 短批审片（会渲帧）”。不从打开的工程或 PATH 猜测 CLI 脚本。
 默认未启用。只接收 CPU Cycles、16:9、24 fps、一个机位、最多 128 个正式帧，不接受多层 EXR 或合成。提交、暂停、选择批次目录后续跑均经同一公共 CLI，面板提交先另存私有副本。此接口用 Blender 后台实际注册/调用运算符与合成帧替身验证；未测屏幕布局或真实算图。
+
+### Linux: single CPU Cycles still (including saved EEVEE scenes)
+
+Use a trusted portable Blender, a private jobs directory, and one source-hashed shot:
+`python3 batch_cli.py --blender /opt/blender/blender --jobs-dir /private/jobs render batch submit --linux-cpu-still --manifest /project/still.json`.
+Copy the ordinary local 1.0 manifest, keep one CPU shot, set its `settings` to `cycles_cpu_still` and set
+`frame_start` and `frame_end` to the same frame. Replace `delivery` with:
+`{"width":512,"height":512,"samples":32,"format":"PNG","color":"SDR"}`.
+Use 16–2048 pixels per side and 1–256 samples. This profile sets Cycles, CPU, a sample cap and denoising off
+in the isolated process after evaluating the selected frame, not in the source file. It preserves the camera
+and source color management; not a visual equivalence guarantee for EEVEE-specific shaders.
+Get the single PNG and its bound receipt from the returned frames directory under
+`SHOT/still/FRAME/`. No preview movie or second frame is produced. Regular frame/review batches retain their original saved-engine contract.
