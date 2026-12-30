@@ -1378,6 +1378,9 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     ui.register()
+    if sys.platform == "win32":
+        from . import native_shot
+        native_shot.register()
     if not bpy.app.background and not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=0.5, persistent=True)
 
@@ -1388,6 +1391,9 @@ def unregister():
     global _cached
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
+    if sys.platform == "win32":
+        from . import native_shot
+        native_shot.unregister()
     ui.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

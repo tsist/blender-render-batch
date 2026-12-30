@@ -1,128 +1,60 @@
 ---
 name: blender-render-batch
-description: 按镜头表提交和监控 Blender 多镜头批渲染，先试渲代表帧或连续短段，再输出逐帧原图与 H.264 审片，并在单镜失败时隔离占位与续跑补算。用于已保存工程的多镜头渲染、自研渲染器冻结清单、静帧与审片校验、断点续跑及 Colab 批渲染。
+description: 在 Blender 5.3 中用 Native Shot 直接渲染当前帧、动画或机器人示例，检查相机、材质和 UV。也用于按镜头表提交常规批渲染、核验 PNG 与 H.264 审片、暂停与续跑，以及处理已有的旧版冻结清单。Use for Native Shot rendering in Blender, ordered shot batches, output checks and recovery.
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
-# Blender 多镜头批渲染
+# Blender 渲染与多镜头批处理 / Blender Render Batch
 
-[Windows 版插件](../../packages/render-batch-1.0.0-native-cg.zip)适用于配有完整渲染运行时的 Blender 5.3。仓库根目录的便携命令行处理常规场景，支持 1920×1080、24 fps 的 PNG 与 H.264 审片。自研渲染、多层 EXR、设备查询和下文的扩展取片命令需要对应的完整项目环境。Linux 使用[本地 CPU 短批说明](../../README.md)，保留其设备和场景限制。
+先判断交付物。当前场景的一张图或一段动画可直接用 Native Shot。需要逐镜进度、校验记录、暂停续跑和整组审片时，用独立批处理流程。只有现成的旧版冻结 JSON 才使用旧版入口。保留用户原场景和已有输出，先用工作副本或独立示例做代表帧检查。
 
-本技能负责把定稿的场景和镜头表稳定算成逐帧原图、单镜与整组 H.264 审片，并在出现缺坏帧时做隔离占位与单镜续跑，属于 [渲染与风格化部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/render.md)。普通静帧或单段测试可直接用 `blenderctl.ps1 render run`，多镜头成组出片按本手册执行。
+## Native Shot 直接渲染
 
-## 怎么做
+1. 使用 Windows x64、Blender 5.3 和支持 Vulkan 1.3 的 NVIDIA 显卡及驱动。设备还需满足[内核要求](https://github.com/tsist/blender-render-batch/blob/v1.1.0/runtime/tools/render_batch_workflow_addon/native_shot/kernel/src/BUILD.md)，没有 CPU 回退。按[安装指南](https://github.com/tsist/blender-render-batch/blob/v1.1.0/runtime/tools/render_batch_workflow_addon/INSTALL.md)从磁盘安装[发行包](https://github.com/tsist/blender-render-batch/releases/download/v1.1.0/render-batch-native-1.1.0.zip)，无需另备配套工程、命令行、独立 Python 或 FFmpeg。
+2. 在 3D 视图按 **N**，打开「渲染批次」并选「自研渲染器」。保持「使用旧版冻结清单」关闭。要测试环境，点「新建机器人示例」或按 **F3** 搜索该名称。它会在当前文件中新建并切换到独立场景。按 **F12**，检查 Render Result 的 Combined 画面。示例使用 Standard 视图变换。
+3. 用自己的场景时，切回目标场景，选好活动相机，点「渲染当前帧」。该按钮会切换场景引擎并开始渲染。也可以在渲染属性中选择 **Native Shot**（`NATIVE_SHOT`）后按 **F12**。单帧用「图像 → 另存为」，再打开保存的图检查尺寸、构图和贴图。
+4. 在渲染属性的 Native Shot 面板调整「采样网格」（每轴 1–8，默认 2）和「投影阴影」（限透视相机）。动画先设新输出目录、帧段和格式。试算有运动的连续短段并回放，确认轮廓、阴影和贴图稳定，再按 **Ctrl+F12** 渲染所需帧段。检查帧数、首尾帧和连播结果。
 
-### 自研渲染器的冻结镜头
+### 当前场景检查
 
-在 Windows 的 Blender 5.3 中，进入 3D 视图侧栏「渲染批次」，在「批次管理」选支持自研镜头的项目 `blenderctl.ps1`。选择「自研渲染器」，指定已经冻结的批次 JSON，再提交后台批渲。此模式从清单读取机位、灯光、帧段和交付设置，保留当前工程与手调。若界面缺少该选项，检查已启用的插件实际构建。同为 1.0.0 的早期包只提供普通场景入口。
+- 当前背景由内核绘制，固定不透明。透明贴图的投影按完整三角形计算。采样网格设为 4 时使用 32 个子样本。
+- 启用透视或正交相机，聚光灯需要透视相机。最多 8 盏可见灯。点光按场景包围盒中心指向灯位的方向近似。关闭渲染区域和多视图。按百分比换算后的宽高各为 16–4096 像素，总像素数不超过 4096 × 2160。
+- 确认活动视图层有可渲染的网格、文字、曲线或曲面。求值后最多 2400 万个三角形角点。其他几何类型先在副本里转成网格。
+- 原理化 BSDF 直接接到活动材质输出。金属度和粗糙度用常量。基础色各通道为 0–1 或直连图像纹理的颜色输出。Alpha 为 1 或来自同一图像的 Alpha 输出。复杂节点可能被拒绝或忽略。
+- 使用 8 位 sRGB 文件图或生成图，平直投影、重复延展、线性插值，矢量输入留空。设置活动渲染 UV。最多 64 个纹理槽，每边上限 8192 像素，解码后的 RGBA 图集含索引最多 120 MiB。
 
-- 使用本地 1.0 清单，包含 1 到 32 个自研镜头，`settings` 可取 `encore`、`dye` 或 `native_shot`。每镜提供已冻结索引 JSON 的绝对路径、对应的 `expected_sha256` 和所需资源。普通 `.blend` 场景另建批次。清单来自可信的本机工作目录，渲染程序与冻结时的版本须匹配。
-- 首次提交先用代表帧。确认批次状态为 `completed`，逐镜核查输出、帧清单和交接记录。用 `render batch-artifact --kind final` 配合批次目录和镜头编号校验文件及解码结果。查单帧 Dye 用 `final` 取 PNG，纯静帧批次没有整组视频。混合批次的审片仅编排视频，Native Shot 即使只算一帧也可交付 MP4。
-- 输入未改时以原批次号续跑。换灯、换源文件或更换渲染程序后，重新冻结并提交新批次。保留旧批次直至新交付验证完成。
-### 1. 查清入口、设备与上游文件
+## Windows 常规多镜头批处理
 
-动手前先查当前命令和可用发行版，省去凭记忆猜参数的麻烦。
+保留[仓库](https://github.com/tsist/blender-render-batch/tree/v1.1.0)和便携启动器。使用 PowerShell 7、Blender 自带的 Python 或 Python 3.13，以及带 `zscale`、`libx264` 和 `drawtext` 的 FFmpeg 与同版 FFprobe。便携流程处理已保存的常规 .blend 工程，输出 1920 × 1080、24 fps、SDR 的 PNG 序列和 BT.709 H.264 审片。使用 16:9 画幅，关闭多层 EXR、合成、VSE、渲染区域和多视图。
+
+1. 从仓库根目录运行 `.\blenderctl.ps1 render batch --help`。用 `render devices` 查询设备。核对镜头顺序、场景、视图层、机位、首末帧、分辨率和帧率。先试一张代表帧，运镜、描边和模拟用连续短段。确认实际设备、降噪、显存与缓存覆盖范围。
+2. 按[清单字段](https://github.com/tsist/blender-render-batch/blob/v1.1.0/skills/blender-render-batch/references/local-1.0.md)写本地 1.0 UTF-8 JSON。按顺序列出 1–32 个镜头，`settings` 使用 `source`。核对工程及外部资源的 SHA-256，有受管缓存时核对相应记录。Cycles 的 CUDA 或 OptiX 使用实查的设备 ID，CPU 需显式选择。EEVEE 和 Workbench 使用 GRAPHICS。便携命令以本地帮助为准，参考里的发行版选择和 JSON 请求属于其他启动器。
+3. 将下方变量设为实际绝对路径。提交后保存返回的批次目录和编号。各次操作沿用相同的 `--jobs-dir`。
 
 ```powershell
 $ctl = './blenderctl.ps1'
-# 仓库自带便携启动器和完整项目均可查此命令
-& $ctl render batch --help
-# 以下两个命令仅适用于完整项目的启动器
-& $ctl discover --product render-batch
-& $ctl render devices
-```
-
-拿到上游交来的已保存 `.blend` 副本后，核对四件事：交片顺序与镜头表（场景、视图层、相机、首末帧）、分辨率与帧率、外部贴图路径与 SHA256、已烘焙的物理或几何缓存回执。源工程带有原生相机时间线标记时，先按镜头表展开明确每镜机位。
-
-默认在本机渲染。用户明确要求在 Colab 正式出片时，默认选 NVIDIA L4 或经实渲验证的更高档 GPU，并配高 RAM 运行时。按 [Colab 远端批渲染指南](references/colab.md) 核验实机并试渲通过后提交整组，所需规格不可分配时禁止静默降级到标准 T4。
-
-**Windows 完整项目的新批次默认用 GPU 完成渲染。** Cycles 从 `render devices` 的检测结果中显式选取当前运行时支持的 GPU 后端及设备 ID。EEVEE 和 Workbench 沿用宿主 `GRAPHICS` 图形路径。只有需要匹配已锁定的 CPU 渲染或降噪设置，或确认 GPU 路径故障并选定 CPU 恢复方案时，才显式使用 CPU 并记录原因。设备失效时按失败镜处理，禁止静默回退 CPU 或切换降噪算法。 面板的 Cycles 设备设置只应用到批次副本。「沿用场景」保留原设备和降噪选择。Linux 短批只走已明确选择的 CPU 路径。
-
-### 2. 按风险先试渲，再锁清单
-
-整批开算前先做小范围试渲，把曝光、噪点、缓存和描边问题挡在正式耗时之前。
-
-- **静态或缓动镜头**：抽一两张代表帧跑单帧试渲，确认构图、曝光和贴图完整。
-- **运镜、物理模拟或三渲二描边镜头**：跑一小段连续帧，连播检查闪烁、布料跳帧和轮廓线稳定度。
-- **Cycles 降噪已启用**：优先验证在 GPU 上运行原降噪算法。固定采样和降噪输入，在原尺寸对比同一代表帧，动画再对比同一短段。确认细节与时序稳定，核对实际设备和峰值显存有余量后，再在工作副本锁定该设置。设备枚举只确认检测结果，试渲要结合实际日志与设备监控核实。
-
-画面和速度确认过关后，编写 UTF-8 镜头清单（`manifest.json`），逐镜锁定源工程路径、SHA256、机位、帧段、缓存回执与真实设备 ID。若硬件、引擎与负载符合 [粒子喷泉 OptiX 8 线程预设](presets/particle-fountain-optix-8-threads-v1.json) 的条件，在清单里写入 `cpu_threads: 8` 随批次锁定；换了显卡、降噪器或场景复杂度明显变化时，先同条件测一小段再定线程数。
-
-### 3. 提交批次并用 wait 盯进度
-
-为本次任务建独立的 `--jobs-dir`，准备好带 `zscale` 和 `libx264` 的 `ffmpeg` 与同版本 `ffprobe`，提交并冻结输入。
-
-```powershell
-# 默认发行版提交新批次
-& $ctl --jobs-dir $jobs --timeout 7200 --async render batch submit `
-    --manifest $manifest --ffmpeg $ffmpeg --ffprobe $ffprobe
-
-# 完整版可按需用全局 --edition render-batch@1.0.0-rc2 选择多层 EXR 运行时
-
-# 查状态与等待阶段性进展（wait_seconds 范围 0-55）
-& $ctl --jobs-dir $jobs render batch status $batchId
+$batch = & $ctl --blender $blender --jobs-dir $jobs --async render batch submit --manifest $manifest --ffmpeg $ffmpeg --ffprobe $ffprobe | ConvertFrom-Json
+if (-not $batch.ok) { throw $batch.error.message }
+$batchId = $batch.data.batch_id
+$batch.artifacts.batch_directory
 & $ctl --jobs-dir $jobs render batch wait $batchId --wait-seconds 30
+& $ctl --jobs-dir $jobs render batch status $batchId
 ```
 
-使用完整项目时，自动化脚本也可以把同一套动作写成 UTF-8 JSON，经 `& $ctl --jobs-dir $jobs request $reqFile` 调用 `render.batch.submit`、`render.batch.status`、`render.batch.wait`、`render.batch.cancel` 或 `render.batch.resume`。
+4. `wait` 单次最多等待 55 秒。核对真实状态和逐镜结果。需要暂停时执行 `& $ctl --jobs-dir $jobs render batch cancel $batchId`，等待 `paused`。查看各镜的 `preview-frames.json`、`final-frames.json` 和失败日志。输入未变时用 `& $ctl --jobs-dir $jobs --async render batch resume $batchId` 复核并续跑。修改源工程、缓存、设备或降噪设置后另起新批次。
+5. 对照帧清单检查路径、帧号、哈希与解码。按原尺寸查看 PNG，再播放逐镜和整组影片，检查帧率、切点、色彩和闪烁。失败镜头可能保留占位段，明确标出未交付镜头。交接时附上原图目录、实际完成帧段、审片和未解决问题。
 
-普通场景批次通过预检后，先输出低分辨率整段预览，再自动接着算终稿。`wait` 单次最多等 55 秒，到点仍在跑就用同一个 `$batchId` 接着等。Blender 3D 视图侧栏「渲染批次」读取同一份状态目录，两边进度实时一致。
+## 旧版冻结清单、Linux 和 Colab
 
-### 4. 失败镜隔离占位与单镜续跑
+- **旧版冻结清单**仅用于已冻结的 Encore、Dye 或 Native Shot 镜头。在 Windows 侧栏「批次管理」选择支持这些镜头的配套工程启动器，进「自研渲染器」勾选「使用旧版冻结清单」，选择可信 JSON。核对索引、哈希、资源和程序版本。常规工程另建批次。Dye 单帧查终稿 PNG，Native Shot 单帧也可能输出 MP4。更改输入后重新冻结。发行包不含该工程启动器，便携命令行也不能执行这类清单。
+- **Linux** 先查[运行条件和完整命令](https://github.com/tsist/blender-render-batch/tree/v1.1.0)。`preflight` 仅查输入。受保护的本地 CPU Cycles 流程需显式启用 `--linux-frames-only` 或 `--linux-cpu-review`，使用可信私有目录、bubblewrap 和 Pillow。审片模式最多 128 个正式帧，每次编码的压缩 PNG 总量最多 256 MiB。无 GPU、后台或自动占位，无法运行 Windows 的 Native Shot 内核。
+- **Colab** 仅在用户要求远端渲染时使用。按[远端指南](https://github.com/tsist/blender-render-batch/blob/v1.1.0/skills/blender-render-batch/references/colab.md)核对资源和授权，先用代表镜头验证实际分配的设备和输出。
 
-整组渲染时，单个镜头失败会影响不到其他独立镜头。其余镜头照常跑完，系统会在整组审片里用占位段（`placeholder`）保住失败镜头的原位置与时长，方便先审整体节奏。
+## English quick reference
 
-需要暂停腾出算力或排查问题时，按下面步骤安全接续：
+For direct rendering, install the [Windows x64 ZIP](https://github.com/tsist/blender-render-batch/releases/download/v1.1.0/render-batch-native-1.1.0.zip) in Blender 5.3 with **Install from Disk**. Native Shot requires an NVIDIA Vulkan 1.3 device. No separate project, CLI, Python installation or FFmpeg is needed. In the 3D Viewport press **N**, open **渲染批次**, select **自研渲染器** and leave **使用旧版冻结清单** off. Click **渲染当前帧** for the current frame. For a separate demo scene, search **新建机器人示例** with **F3**, then press **F12** and use **Image → Save As**.
 
-1. 对原批次执行 `& $ctl --jobs-dir $jobs render batch cancel $batchId`，等状态落到 `paused` 再动下一步。
-2. 检查批次目录下 `shots/s-<镜头ID>/preview-frames.json` 与 `final-frames.json`，核对已验帧的路径、解码结果与哈希，同时看 `attempt_errors` 和底层作业日志定位失败原因。
-3. 排除故障后，使用原启动器、原作业目录和批次号执行 `& $ctl --jobs-dir $jobs --async render batch resume $batchId`。先核对已有帧，再补缺帧或重新编码。
-4. 若需要修改源工程内容、缓存或渲染预设，在保存新副本后另起新批次提交，保持每个批次与输入指纹一一对应。同一镜头已有锁定输出时，补帧须沿用原降噪算法与执行设备设置。确需改动时，在新批次重算整镜，避免在一镜内混用两套降噪结果。
+For your scene select **Native Shot** (`NATIVE_SHOT`) in Render Properties. Check a still with **F12**, then choose a fresh output directory, format and frame range before **Ctrl+F12**. Check saved frames and play a short sequence before a full run. See the [bilingual guide](https://github.com/tsist/blender-render-batch/blob/v1.1.0/runtime/tools/render_batch_workflow_addon/INSTALL.md) for supported materials, lights and resolution.
 
-本地清单字段、预检规则和状态细节见 [本地批渲染清单、命令与状态细则](references/local-1.0.md)。
-
-### 5. 找回产物并核验画面
-
-便携环境读取 `render batch status` 返回的镜头路径和状态。以下命令使用完整项目启动器。拿到旧工程或刚完工的批次，用 `render batch-panel` 找回批次目录和成片记录，用 `render batch-artifact` 做无播放器解码核验。
-
-```powershell
-# 按已保存 .blend 路径扫描历史或当前批次
-& $ctl --jobs-dir $jobs render batch-panel --operation scan-project --project $blendPath
-
-# 读取整组审片、单镜终稿或面板恢复日志
-& $ctl --jobs-dir $jobs render batch-panel --operation review --batch-directory $batchDir
-& $ctl --jobs-dir $jobs render batch-panel --operation final --batch-directory $batchDir --shot-id $shotId
-& $ctl --jobs-dir $jobs render batch-panel --operation cli-log --batch-directory $batchDir
-
-# 校验并解码已发布的审片或终稿产物
-& $ctl render batch-artifact --batch-directory $batchDir --kind review --batch-id $batchId
-& $ctl render batch-artifact --batch-directory $batchDir --kind final --batch-id $batchId --shot-id $shotId
-```
-
-视频通过解码核验后，按正常速度播放单镜与整组 H.264 审片，查闪烁、拖影、色彩标记（SDR BT.709）和切点衔接；再打开原尺寸终稿 PNG，放大检查细粒子、高光与轮廓边缘。
-
-## 交给下游
-
-- **交付内容**：按镜头顺序排列的逐帧无损原图、单镜与整组 H.264 审片视频、帧清单（含逐帧路径与 SHA256），以及标明色彩空间、Alpha 方式、分层通道与帧段的批次状态记录。
-- **交合成部门**：附上分层序列目录、通道清单与帧段说明，供合成节点直接接线。
-- **交剪辑部门**：用 `render batch-panel --operation final --shot-id <ID>` 导出各镜成片路径与 SHA，供剪辑按稳定镜头 ID 原位换片。
-- **交用户审看**：无需后期合成的成品镜头，核对完原图与审片后直接作为**审看②（最终帧）**交付拍板。
-
-## 例子：三镜粒子动画提交、断点续跑与交剪辑
-
-接到上游任务：把定稿的 `work/fountain/shots-v02.blend`（三段带原生相机切点的镜头，含已烘焙粒子缓存回执）算成 1080p 24 fps 序列与 H.264 审片，交剪辑原位换片。
-
-1. 跑 `discover --product render-batch` 和 `render devices`，拿到本机 OptiX 设备 ID，核对工程 SHA256 与缓存回执一致。
-2. 先对三个镜头各抽 1 帧加第 2 镜连续 8 帧做试渲，确认粒子曝光正常、无闪烁，并套用 `cpu_threads: 8`。
-3. 写好 `manifest.json`，建 `work/audit/<batch>/`，加 `--render-batch-release 0.3.1-dev` 执行 `render batch submit`，拿到 `$batchId`。
-4. 用 `render batch wait $batchId --wait-seconds 30` 跟踪进度。第 1 镜算完后临时需要腾出显卡，跑 `render batch cancel $batchId` 等状态变为 `paused`。
-5. 空闲后用同一个 `--jobs-dir` 和 `$batchId` 执行 `render batch resume $batchId`。系统核对第 1 镜已验帧哈希后直接复用，接着补齐第 2、3 镜并生成整组审片。
-6. 跑 `render batch-artifact` 校验解码、帧数和 BT.709 标记，人工看完审片与原尺寸 PNG 无误后，用 `render batch-panel --operation final` 导出三镜成片路径与 SHA，连同逐帧原图清单交给剪辑部门原位换片。
-
-## 参考
-
-- [本地批渲染清单、命令与状态细则](references/local-1.0.md)
-- [Colab 远端批渲染与断线恢复](references/colab.md)
-- [调度示例：粒子喷泉 OptiX 8 线程](presets/particle-fountain-optix-8-threads-v1.json)
-- [版本证据、契约与历史验收索引](references/sources.md)
+Use the separate portable launcher for ordered ordinary shots and H.264 reviews. Keep the jobs directory and batch ID for recovery. Verify frame records and decoded media, and report any placeholder shots. Legacy frozen JSON requires a compatible project launcher. Linux CPU jobs require explicit opt-in. See the [batch instructions](https://github.com/tsist/blender-render-batch/tree/v1.1.0) for dependencies and limits.

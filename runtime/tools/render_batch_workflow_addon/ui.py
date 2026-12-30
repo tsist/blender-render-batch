@@ -31,11 +31,12 @@ _ENGINES = (
     ("SOURCE", "沿用场景", ""), ("BLENDER_EEVEE", "EEVEE", ""), ("CYCLES", "Cycles", ""),
 )
 if sys.platform == "win32":
-    _ENGINES += (("NATIVE", "自研渲染器", "读取 Encore、Dye 或 Native Shot 的冻结清单，保留当前工程"),)
+    _ENGINES += (("NATIVE", "自研渲染器", "直接渲染当前场景，或从旧版冻结清单提交批次"),)
 
 
 class RBW_PG_workbench(bpy.types.PropertyGroup):
     engine: EnumProperty(name="渲染引擎", items=_ENGINES)
+    legacy_native: BoolProperty(name="使用旧版冻结清单", default=False, options={"SKIP_SAVE"})
     native_manifest: StringProperty(name="冻结清单", subtype="FILE_PATH", options={"SKIP_SAVE"},
                                     description="本地批渲染 1.0 JSON，支持 encore、dye 和 native_shot")
     device: EnumProperty(name="Cycles 设备", items=(
@@ -160,6 +161,16 @@ class RBW_OT_submit(bpy.types.Operator):
             return {"CANCELLED"}
         try:
             native = settings.engine == "NATIVE"
+            if native and not settings.legacy_native:
+                if not scene.camera:
+                    raise ValueError("请先设置渲染相机")
+                if bpy.app.is_job_running("RENDER"):
+                    raise ValueError("正在渲染，请等待当前任务结束")
+                scene.render.engine = "NATIVE_SHOT"
+                mode = "EXEC_DEFAULT" if bpy.app.background else "INVOKE_DEFAULT"
+                result = bpy.ops.render.render(mode)
+                # The nested render operator owns its own modal event handler.
+                return {"CANCELLED"} if "CANCELLED" in result else {"FINISHED"}
             if native:
                 selected = _launcher_file(manager)
                 if sys.platform != "win32" or (selected and (selected.parent / "batch_cli.py").is_file()):
@@ -303,6 +314,17 @@ class RBW_PT_batch_status(bpy.types.Panel):
         props = prop_column(layout)
         props.prop(settings, "engine")
         if native:
+            props.prop(settings, "legacy_native")
+            if not settings.legacy_native:
+                props.prop(scene, "camera", text="渲染相机")
+                layout.operator("native_shot.new_demo", icon="ADD")
+                primary_button(layout, "rbw.submit_from_scene", "渲染当前帧",
+                               icon_value=_ICONS.action_id("batch_submit"),
+                               enabled=not _RUNNER.running and bool(scene.camera))
+                layout.label(text=("F12 单帧，Ctrl F12 动画" if scene.render.engine == "NATIVE_SHOT"
+                                   else "点「渲染当前帧」切换场景引擎"))
+                return
+            layout.label(text="旧版批次需要配套项目启动器", icon="INFO")
             props.prop(settings, "native_manifest")
             layout.label(text="相机、帧范围和交付设置沿用冻结清单", icon="INFO")
             ready = bool(settings.native_manifest.strip())

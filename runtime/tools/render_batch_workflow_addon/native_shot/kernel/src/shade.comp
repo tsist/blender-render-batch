@@ -1,0 +1,459 @@
+#version 450
+// The painted palette is sRGB. Stage radiance, line coverage and film are linear.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba8) uniform readonly image2D albedo;
+layout(binding=1,rgba16f) uniform readonly image2D normalDepth;
+layout(binding=2,rgba8) uniform writeonly image2D target;
+layout(binding=4,rgba8) uniform readonly image2D beforeFringe;
+layout(binding=5,rgba16f) uniform readonly image2D beforeDepth;
+layout(binding=6,std430) readonly buffer Stage {vec4 v[128];} rig;
+layout(binding=7,std430) buffer Layers {vec4 values[];} film;
+layout(binding=8) uniform sampler2DArrayShadow lightDepth;
+int partOf(float a){int i=int(a*255.+.5)&31;return i>16?1:i;}
+layout(push_constant) uniform PC {mat4 vp; vec4 key;vec4 fill;vec4 art;vec4 view;}pc;
+float sat(float a){return clamp(a,0.,1.);}
+float pow2(float a){return a*a;}
+bool affects(float flags,int part){return (int(flags)&(1<<part))!=0;}
+vec3 decode(vec3 v){
+    v=max(v,vec3(0.));
+    return mix(v/12.92,pow((v+.055)/1.055,vec3(2.4)),greaterThan(v,vec3(.04045)));
+}
+vec3 encode(vec3 v){
+    v=clamp(v,0.,1.);
+    vec3 encoded=mix(v*12.92,1.055*pow(v,vec3(1./2.4))-.055,greaterThan(v,vec3(.0031308)));
+    return roundEven(encoded*255.)/255.;
+}
+void emitPlane(int index,vec4 value){
+    if(rig.v[63].x==2.){
+        // All film samples use one frozen, nonnegative light rig. A -0 group
+        // gain could leave -0 in the preceding sample, so accumulate as usual
+        // for sign-set gains. Bitwise zero excludes -0 and subnormal inputs.
+        uvec2 gains=floatBitsToUint(rig.v[60].xy);
+        if(((gains.x|gains.y)&0x80000000u)==0u &&
+           all(equal(floatBitsToUint(value),uvec4(0u))))return;
+        value+=film.values[index];
+    }
+    // Mode 1 always overwrites every plane, even when reusing the film.
+    film.values[index]=value;
+}
+void finish(ivec2 xy,ivec2 sz,float code,vec3 base,vec3 k,vec3 r,vec3 inkColor,float alpha){
+    vec4 beauty=vec4(base+k+r,1.), line=vec4(inkColor,1.)*alpha;
+    vec4 crossTerm=beauty*alpha;
+    vec4 result=beauty+line-crossTerm;
+    if(rig.v[63].x==0.){
+        imageStore(target,xy,vec4(encode(result.rgb),code));
+        return;
+    }
+    int n=sz.x*sz.y,i=xy.y*sz.x+xy.x;
+    // Alpha for group contributions is sample support, not an additive light quantity.
+    vec4 key=vec4(k,float(any(greaterThan(k,vec3(0.)))));
+    vec4 rim=vec4(r,float(any(greaterThan(r,vec3(0.)))));
+    emitPlane(i,result);
+    emitPlane(i+n,beauty);
+    emitPlane(i+2*n,line);
+    emitPlane(i+3*n,crossTerm);
+    emitPlane(i+4*n,key);
+    emitPlane(i+5*n,rim);
+    emitPlane(i+6*n,key*alpha);
+    emitPlane(i+7*n,rim*alpha);
+}
+vec3 atPixel(vec2 uv,float reciprocalW){
+    vec4 q=rig.v[1]*(uv.x*2.-1.)+rig.v[2]*(uv.y*2.-1.)+rig.v[4];
+    return (q.xyz+rig.v[3].xyz*((reciprocalW-q.w)/rig.v[3].w))/reciprocalW;
+}
+float preciseW(float w,int code){
+    int lo=code&31, hi=code>>5;
+    int residual=lo>16?int((float(15*hi+lo-17)+.5)*(8192./120.)):hi*1024+512;
+    return code==0?w:intBitsToFloat(floatBitsToInt(w)+residual);
+}
+float compareShadow(vec3 tc,int layer){
+    return texture(lightDepth,vec4(tc.xy,float(layer),tc.z));
+}
+float lightCoverage(vec2 uv,float w,int code) {
+    if(rig.v[7].x==0.)return 0.;
+    w=preciseW(w,code);
+    vec3 P=atPixel(uv,w);
+    vec3 q=(mat4(rig.v[56],rig.v[57],rig.v[58],rig.v[59])*vec4(P,1.)).xyz;
+    vec3 tc=vec3(.5*q.xy+.5,q.z-rig.v[7].y);
+    if(any(lessThan(tc,vec3(0.)))||any(greaterThan(tc,vec3(1.))))return 0.;
+    float r=rig.v[7].z;
+    if(r==0.)return 1.-compareShadow(tc,0);
+    // A deterministic disk aligned to light space. No screen-space rotation or frame noise.
+    vec2 stepUV=vec2(r)/vec2(textureSize(lightDepth,0).xy);
+    const vec2 taps[6]=vec2[](vec2(.13,.28),vec2(-.45,.08),vec2(.36,-.48),
+                             vec2(.72,.31),vec2(-.28,.82),vec2(-.84,.43));
+    float visible=2.*compareShadow(tc,0);
+    for(int k=0;k<6;k++){
+        vec3 d=vec3(stepUV*taps[k],0.);
+        visible+=compareShadow(tc+d,0)+compareShadow(tc-d,0);
+    }
+    return clamp(1.-visible/14.,0.,1.);
+}
+float shadowAt(int j,int id,vec3 P,vec3 D){
+    int k=64+6*j;
+    vec4 rule=rig.v[k+4];
+    if(rule.x==0.||!affects(rule.y,id))return 0.;
+    vec4 pos=mat4(rig.v[k],rig.v[k+1],rig.v[k+2],rig.v[k+3])*vec4(P+D*rig.v[k+5].x,1.);
+    if(pos.w<=0.)return 0.;
+    vec3 tc=pos.xyz/pos.w;
+    if(rig.v[8+6*j].w>0.&&dot(tc.xy,tc.xy)>1.)return 0.;
+    tc.xy=tc.xy*.5+.5;
+    if(any(lessThan(tc,vec3(0.)))||any(greaterThan(tc,vec3(1.))))return 0.;
+    int layer=j+1;
+    float lit=compareShadow(tc,layer);
+    if(rule.w>0.){
+        vec2 t=vec2(.78,.36)*rule.w/vec2(textureSize(lightDepth,0).xy);
+        vec3 a=vec3(t,0.),b=vec3(-t.y,t.x,0.);
+        lit=.2*(lit+compareShadow(tc+a,layer)+compareShadow(tc-a,layer)
+                +compareShadow(tc+b,layer)+compareShadow(tc-b,layer));
+    }
+    return rule.z*sat(1.-lit);
+}
+vec3 illuminate(int i,int part,vec3 color,vec3 N,vec3 V,vec3 P){
+    vec4 masks=rig.v[i+3],coeff=rig.v[i+4],light=rig.v[i+2];
+    if(light.w==0.||((int(masks.x)|int(masks.y)|int(masks.z))&(1<<part))==0)return vec3(0.);
+    vec3 D=rig.v[i+1].xyz;
+    float falloff=light.w;
+    if(rig.v[i].w>0.){
+        vec3 toLight=rig.v[i].xyz-P;
+        float d2=max(dot(toLight,toLight),1e-7);
+        vec3 ray=toLight*inversesqrt(d2);
+        float lo=rig.v[i+1].w;
+        falloff*=smoothstep(lo,max(lo+.00001,coeff.w),dot(D,ray))/max(.04,d2);
+        D=ray;
+    }
+    float nl=dot(N,D), nv=sat(dot(N,V));
+    vec3 radiance=vec3(0.);
+    if(affects(masks.x,part)){
+        // A restrained wrap and a second graphic band. Do not move the designed face cut.
+        vec3 bounce=.29+.71*color;
+        if(part==4)bounce=.19+.62*color;
+        if(part==8||part==5)bounce=.11+.69*color;
+        if(part==9)bounce=.12+.41*color;
+        radiance+=coeff.x*(.12+.88*smoothstep(-.04,.32,nl))*sat(.4+.74*nl)*bounce;
+    }
+    if(affects(masks.y,part)){
+        vec3 H=normalize(D+V+vec3(1e-5));
+        float spec=dot(H,N);
+        vec3 response=vec3(smoothstep(.92,.985,spec));
+        // Graphic lobes in linear light. Keep the cloth dye, isolate sharp
+        // specular stripes on the piping and reflected edges of the grille.
+        if(part==4)response=(.048+.20*color)*smoothstep(.79,.99,spec);
+        if(part==8)response=(.23+.40*color)*smoothstep(.95,.977,spec);
+        if(part==5||part==9){
+            float band=abs(dot(reflect(-D,N),normalize(vec3(.35,.16,.9)))-.24);
+            response=vec3(.63*smoothstep(.965,.985,spec)+.59*(1.-smoothstep(.064,.092,band)));
+            if(part==5)response*=.57+.63*color;
+        }
+        radiance+=coeff.y*response*smoothstep(.03,.26,nl);
+    }
+    if(affects(masks.z,part)){
+        float edge=1.-smoothstep(.08,.48,nv);
+        float side=smoothstep(.02,.82,nl);
+        float roll=part==4?.42:(part==8||part==9?.68:1.);
+        radiance+=coeff.z*edge*side*roll;
+    }
+    return light.rgb*falloff*radiance*(1.-shadowAt((i-8)/6,part,P,D));
+}
+float caster(ivec2 q,ivec2 size,float z){
+    if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,size)))return 0.;
+    if(partOf(imageLoad(albedo,q).a)!=3)return 0.;
+    return smoothstep(.00015,.0016,imageLoad(normalDepth,q).w-z);
+}
+float fringeOcclusion(vec2 at,ivec2 size,float z){
+    ivec2 q=ivec2(floor(at));vec2 f=fract(at);
+    return mix(mix(caster(q,size,z),caster(q+ivec2(1,0),size,z),f.x),
+               mix(caster(q+ivec2(0,1),size,z),caster(q+ivec2(1,1),size,z),f.x),f.y);
+}
+// Keep the original lash shape but suppress highlights on superposed lash sheets.
+// At the end stop the two lid rims can still expose a subpixel sliver of sclera.
+void lid(ivec2 pos,ivec2 size,inout vec4 color,inout int part){
+    int closure=int(pc.fill.w)>>17;
+    if(closure==127 && part==2){
+        // Only close a seam adjacent to an actual lash. Expose larger rig errors.
+        bool seam=false;
+        for(int j=-2;j<=2;++j)for(int i=-2;i<=2;++i){
+            ivec2 q=clamp(pos+ivec2(i,j),ivec2(0),size-1);
+            if(partOf(imageLoad(beforeFringe,q).a)==14)seam=true;
+        }
+        if(seam){part=14;color.a=14./255.;}
+    }
+    if(part==14)color.rgb=mix(color.rgb,vec3(.346,.217,.249),smoothstep(82.,127.,float(closure)));
+}
+vec3 stage(vec2 p){
+    vec3 top=vec3(.048,.049,.124), under=vec3(.22,.155,.285);
+    vec3 sky=mix(top,under,p.y);
+    vec2 d=(p-vec2(.54,.45))*vec2(1.65,1.);
+    sky+=vec3(.035,.245,.255)*exp(-3.9*dot(d,d));
+    float trail=p.x+.32*p.y;
+    sky+=vec3(.065,.14,.158)*exp(-48.*pow2(trail-.42));
+    sky+=vec3(.163,.053,.045)*exp(-120.*pow2(trail-1.14));
+    // Two defocused rows of practicals on opposite diagonals.
+    for(int j=0;j<2;j++){
+        float side=float(j);
+        vec2 q=vec2(8.0*p.x,4.5*p.y);
+        q.y+=mix(.54,-.32,side)*q.x;
+        q-=mix(vec2(.0,1.68),vec2(.47,.45),side);
+        float n=fract(sin((floor(q.x)+side*2.71)*7.58+.04)*457.9);
+        vec2 delta=vec2(fract(q.x)-.5,q.y-.5);
+        delta.y-=mix(.54,-.32,side)*delta.x;
+        float r=length(delta);
+        float lit=(1.-smoothstep(.11,.24,r))*.23+exp(-r*r*11.)*.27*(1.-smoothstep(.23,.48,r));
+        sky+=mix(vec3(.43,.83,1.),vec3(1.,.58,.45),side)*lit*(.35+.63*n);
+    }
+    return sky*(1.-.28*dot(d,d));
+}
+float border(ivec2 here,ivec2 size,int id,vec4 nt){
+    float ink=0.;
+    for(int k=0;k<4;k++){
+        ivec2 delta=ivec2((k==0?1:(k==1?-1:0)),(k==2?1:(k==3?-1:0)));
+        ivec2 xy=clamp(here+delta,ivec2(0),size-1);
+        vec4 n=imageLoad(normalDepth,xy);
+        int other=partOf(imageLoad(albedo,xy).a);
+        float jump=(nt.w-n.w)/max(nt.w,1e-6);
+        // Apply one-sided silhouettes at depth discontinuities, without
+        // darkening the background or fattening the drawn lashes.
+        float edge=smoothstep(.012,.038,jump);
+        if(other!=id && id!=6 && other!=6 && other!=7 && id!=2 && other!=13 && other!=14 && other!=15) edge=max(edge,.55);
+        if(other==id && id!=1 && id!=2)edge=max(edge,.45*smoothstep(.62,1.2,1.-dot(nt.xyz,n.xyz)));
+        ink=max(ink,edge);
+    }
+    return ink;
+}
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(target);
+    if(any(greaterThanEqual(p,size)))return;
+    vec2 uv=(vec2(p)+.5)/vec2(size);
+    vec4 a=imageLoad(albedo,p), m=imageLoad(normalDepth,p);
+    int id=partOf(a.a);
+    int style=int(pc.art.z);
+    float inkStrength=float(style&255)/255.;
+    float reveal=float((style>>8)&255)/255.;
+    float eyeShadow=float((style>>16)&255)/255.;
+    // Draw the original translucent eyelid mesh as a separate, depth-tested layer.
+    bool overlay=id==13;
+    if(overlay){
+        a=imageLoad(beforeFringe,p);
+        m=imageLoad(beforeDepth,p);
+        id=partOf(a.a);
+    }
+    lid(p,size,a,id);
+    int code=int(a.a*255.+.5);
+    a.a=float(id)/255.;
+    if(rig.v[63].x==3.){
+        // The reference film uses unit RGB radiance for individually editable groups.
+        // Cross terms are essential for hair silhouette pixels that have mixed coverage.
+        int n=size.x*size.y,i=p.y*size.x+p.x;
+        vec3 keyScale=rig.v[60].rgb-1.,rimScale=rig.v[61].rgb-1.;
+        vec3 beauty=film.values[i+n].rgb+keyScale*film.values[i+4*n].rgb+rimScale*film.values[i+5*n].rgb;
+        vec3 interaction=film.values[i+3*n].rgb+keyScale*film.values[i+6*n].rgb+rimScale*film.values[i+7*n].rgb;
+        vec3 combined=beauty+rig.v[62].y*(film.values[i+2*n].rgb-interaction);
+        imageStore(target,p,vec4(encode(combined*rig.v[62].x),a.a));
+        return;
+    }
+    if(pc.art.w<0.){
+        float depth=clamp((1.-.5*m.w)*(18./17.5),0.,1.);
+        uint code=uint(depth*16777215.+.5);
+        code=min(code,16777215u);
+        imageStore(target,p,vec4(vec3(code&255u,(code>>8)&255u,code>>16)/255.,a.a));
+        return;
+    }
+    vec3 P=vec3(0.);
+    if(id>0&&rig.v[3].w!=0.)P=atPixel(uv,preciseW(m.w,code));
+    if(rig.v[112].x>0.){
+        int j=int(rig.v[112].x)-1, i=8+6*j;
+        vec3 D=rig.v[i].w>0.?normalize(rig.v[i].xyz-P):rig.v[i+1].xyz;
+        float amount=id==0?0.:shadowAt(j,id,P,D);
+        finish(p,size,a.a,vec3(amount),vec3(0.),vec3(0.),vec3(0.),0.);
+        return;
+    }
+    if(rig.v[6].w==3.){
+        float occlusion=id==1?lightCoverage(uv,m.w,code):0.;
+        finish(p,size,a.a,vec3(occlusion),vec3(0.),vec3(0.),vec3(0.),0.);
+        return;
+    }
+    if(id==0){
+        finish(p,size,0.,decode(stage(uv)),vec3(0.),vec3(0.),vec3(0.),0.);
+        return;
+    }
+    vec3 under=vec3(0.);
+    float through=0.;
+    int exposed=0;
+    bool holdBelow=false;
+    if(id==3 && reveal>0.){
+        vec4 below=imageLoad(beforeFringe,p);
+        int part=partOf(below.a);
+        lid(p,size,below,part);
+        if(part==2||part==14||part==15){
+            float z=imageLoad(beforeDepth,p).w;
+            float gap=(m.w-z)/max(m.w*z,1e-5);
+            through=(part==2?.43:1.)*reveal*(1.-smoothstep(.095,.155,gap));
+            under=decode(below.rgb);
+            if(through>0.){
+                holdBelow=rig.v[122].x>0. || affects(rig.v[0].y,part);
+                if(rig.v[125].y>0.)exposed=part;
+            }
+        }
+    }
+    // Each shading sample has its own owner. A visible eye behind a fringe
+    // may inherit protection. Solid nearer geometry never inherits it.
+    int owners=(1<<id) | (exposed==0?0:1<<exposed);
+    bool freezeKey=(int(rig.v[123].x)&owners)!=0;
+    bool skipFill=(int(rig.v[123].y)&owners)!=0;
+    bool skipEnv=(int(rig.v[123].z)&owners)!=0;
+    bool skipStage=(int(rig.v[123].w)&owners)!=0;
+    vec4 sourceKey=freezeKey?rig.v[124]:pc.key;
+    vec3 N=(id==1 && m.z>1.5)?rig.v[6].xyz:normalize(m.xyz);
+    vec3 V=normalize(pc.view.xyz), L=normalize(sourceKey.xyz);
+    if(dot(N,V)<0.)N=-N;
+    vec3 H=normalize(L+V+vec3(.00001));
+    float nl=dot(N,L),nv=sat(dot(N,V)),nh=sat(dot(N,H));
+    float cut=freezeKey?rig.v[125].x:pc.art.y;
+    float value=nl*sourceKey.w+.24*(sourceKey.w-1.);
+    float lit=smoothstep(cut-.025,cut+.025,value);
+    float mid=smoothstep(cut-.47,cut-.42,value);
+    vec3 shade=mix(vec3(.40,.33,.56),vec3(.685,.615,.78),mid);
+    shade=mix(shade,vec3(1.03,1.,.976),lit);
+    vec3 c=a.rgb*shade;
+    bool hair=(id==3 || id==10);
+    if(id==1 || id==12){
+        bool separate=(id==1 && rig.v[113].x>0.);
+        float facePower=separate?rig.v[113].y:sourceKey.w;
+        float faceCut=separate?rig.v[113].z:cut;
+        float faceValue=separate?(dot(N,normalize(rig.v[121].xyz))*facePower+.24*(facePower-1.)):value;
+        float face=smoothstep(faceCut-.23,faceCut-.16,faceValue);
+        if(id==1 && m.z>1.5){
+            int basis=int(pc.art.w)-1;
+            float turn=float(basis & 8191)/4095.-1.;
+            float up=float(basis>>13)/1023.-1.;
+            float vertical=clamp(m.z-2.,-.35,.75);
+            float threshold=abs(turn)*.68+.24*(faceCut-.11)+.23*(1.-min(1.,facePower));
+            threshold+=max(0.,up-.57)*(.18-.24*vertical)+max(0.,-up)*(.08+.22*vertical);
+            float sdf=turn>0.?m.y:m.x;
+            face=smoothstep(threshold-.006,threshold+.006,sdf);
+            if(rig.v[6].w==1.){
+                vec3 fringeL=rig.v[117].w>0.?rig.v[117].xyz:L;
+                vec2 tap=vec2(p)+vec2(fringeL.x*14.,-fringeL.z*16.)*(size.y/1080.);
+                face*=1.-.73*fringeOcclusion(tap,size,m.w);
+            }
+        }
+        if(id==1 && rig.v[6].w==2.)
+            face*=1.-rig.v[7].w*lightCoverage(uv,m.w,code);
+        if(id==1)c=a.rgb*mix(rig.v[115].rgb,rig.v[116].rgb,face);
+        else c=a.rgb*mix(vec3(.956,.728,.798),vec3(1.005,.984,1.),face);
+        if(id==12)c*=vec3(.946,.801,.869);
+    }
+    bool holdEye=rig.v[122].x>0. && (id==2||id==14||id==15);
+    if(id==2){
+        c=holdEye?a.rgb:a.rgb*(.95+.05*lit);
+        if(overlay)c*=mix(vec3(1.),vec3(.64,.71,.85),eyeShadow);
+    }
+    if(id==3 || id==10){
+        vec3 dark=mix(vec3(.584,.414,.637),vec3(.836,.655,.855),mid);
+        c=a.rgb*mix(dark,vec3(1.,1.,1.),lit);
+        c+=vec3(.05,.04,.072)*smoothstep(.96,.982,nh)*rig.v[114].w;
+        // Design the broad light band in the head's coordinate system.
+        // The original strand masks and thickness remain in the albedo.
+        float art=rig.v[115].w;
+        vec3 paint=a.rgb*mix(vec3(.9,.8,.92),vec3(1.),.37+.63*lit);
+        c=mix(c,paint,rig.v[116].w);
+        if(art>0. && rig.v[118].w>0.){
+            vec3 surface=P;
+            if(rig.v[3].w==0.){
+                // With every projector disabled, derive from this exact subsample.
+                mat4 inv=inverse(pc.vp);
+                vec4 q=inv[0]*(uv.x*2.-1.)+inv[1]*(uv.y*2.-1.)+inv[3];
+                float w=preciseW(m.w,code);
+                if(abs(inv[2].w)>1e-8)surface=(q.xyz+inv[2].xyz*((w-q.w)/inv[2].w))/w;
+            }
+            vec3 r=surface-rig.v[118].xyz;
+            float x=dot(r,rig.v[120].xyz), z=dot(r,rig.v[119].xyz);
+            float tilt=dot(N,rig.v[120].xyz);
+            float flow=x+(.14+.35*tilt)*(z-.14);
+            float ridge=1.-abs(2.*fract(flow*33.+.23)-1.);
+            float edge=1.-abs(2.*fract(flow*61.-.12)-1.);
+            float sweep=z+.9*x*x-.014*tilt-.009*ridge;
+            float taper=smoothstep(.04,.46,nv)*(1.-smoothstep(.48,.79,abs(tilt)));
+            float width=.005+.005*edge+.006*ridge;
+            float band=(1.-smoothstep(width-.0009,width+.0009,abs(sweep-.136)))*taper;
+            c=mix(c,vec3(1.,.91,.956),band*.56*art);
+        }
+    }
+    if(id==4)c+=a.rgb*.086*smoothstep(.89,.947,nh);
+    if(id==8 || id==9)c+=vec3(.12,.095,.079)*smoothstep(.93,.952,nh);
+    if(id==5){
+        c+=vec3(.45,.38,.33)*smoothstep(.87,.89,nh);
+        c+=vec3(.36,.41,.48)*smoothstep(.96,.97,nh);
+    }
+    if(id!=1 && id!=2 && id!=12) c+=vec3(.21,.55,.68)*(1.-smoothstep(.10,.255,nv))*smoothstep(.1,.65,N.x+.48*N.z)*(hair?rig.v[114].x:1.);
+    if(id==6 || id==7 || id==11 || id==14 || id==15)c=a.rgb;
+    if(id==16)c=a.rgb*vec3(.85,.69,.79);
+    if(!skipEnv && !holdEye && affects(pc.view.w,id)){
+        vec3 R=reflect(-V,N);
+        vec3 env=mix(vec3(.12,.07,.23),vec3(.29,.66,.91),smoothstep(-.2,.24,R.z));
+        c+=env*pc.art.x*(.24+.58*pow2(1.-nv)+.34*smoothstep(.36,.56,R.z));
+    }
+    if(!skipFill && !holdEye && affects(pc.fill.w,id)){
+        float wrap=sat(.52+.6*dot(N,normalize(vec3(.93,-.72,.23))));
+        c+=pc.fill.rgb*(.15+.55*wrap)*(1.-min(c,vec3(1.))*.48);
+    }
+    float ink=border(p,size,id,m)*inkStrength;
+    if(id==7||id==6||id==11||id==14||id==15||id==16) ink=0.;
+    if(id==1) ink*=.46;
+    if(id==2) ink*=.25;
+    if(id==3||id==10){
+        // The earlier screen-space line profile is retained for direct comparisons.
+        float support=0.;
+        for(int j=0;j<4;j++){
+            ivec2 q=clamp(p+ivec2((j&1)*2-1,(j&2)-1),ivec2(0),size-1);
+            float other=imageLoad(normalDepth,q).w;
+            support+=smoothstep(.005,.021,(m.w-other)/max(m.w,1e-5));
+        }
+        ink=max(.84*ink,support*.19*inkStrength);
+    }
+    vec3 inkColor=(id==3||id==10)?vec3(.275,.126,.216):vec3(.021,.015,.073)+a.rgb*.11;
+    // Accent only the visible lower eyelid bordering the skin.
+    if(id==2 && rig.v[114].y>0.){
+        float edge=0.;
+        vec4 p0=pc.vp*vec4(rig.v[118].xyz,1.);
+        vec4 p1=pc.vp*vec4(rig.v[118].xyz-rig.v[119].xyz*.015,1.);
+        vec2 down=(p1.xy/p1.w-p0.xy/p0.w)*size;
+        down=length(down)>.00001?normalize(down):vec2(0.,1.);
+        for(int i=1;i<=3;i++){
+            ivec2 q=clamp(p+ivec2(round(down*float(i))),ivec2(0),size-1);
+            if(partOf(imageLoad(albedo,q).a)==1)edge=max(edge,clamp(2.15*float(size.y)/1080.+.5-float(i),0.,1.));
+        }
+        ink=max(ink,edge*rig.v[114].y*inkStrength);
+        if(edge>0.)inkColor=vec3(.25,.13,.20);
+    }
+    // Keep the nose stroke tied to the designated nose mesh, behind foreground objects.
+    if(id==1 && rig.v[114].z>0. && rig.v[118].w>0.){
+        vec4 t0=pc.vp*vec4(rig.v[118].xyz,1.);
+        vec4 t1=pc.vp*vec4(rig.v[118].xyz-rig.v[119].xyz*.0056,1.);
+        if(t0.w>0. && t1.w>0. && dot(V,rig.v[6].xyz)>.35){
+            vec2 s0=(t0.xy/t0.w*.5+.5)*size, s1=(t1.xy/t1.w*.5+.5)*size;
+            vec2 v=s1-s0, d=vec2(p)+.5-s0;
+            float u=sat(dot(v,d)/max(.001,dot(v,v)));
+            float width=clamp(length(v)*.112,.4,3.5)*(1.-.27*u);
+            float line=1.-smoothstep(width*.62,width*1.22,length(d-u*v));
+            if(line>0. && abs(1./m.w-t0.w)<.030){
+                ink=max(ink,line*rig.v[114].z*inkStrength);
+                inkColor=vec3(.415,.195,.199);
+            }
+        }
+    }
+    vec3 base=decode(c),key=vec3(0.),rim=vec3(0.);
+    bool locked=skipStage||holdBelow||holdEye||affects(rig.v[0].y,id);
+    if(!locked){
+        float hairGain=hair?rig.v[113].w:1.;
+        if(affects(rig.v[0].z,id))base*=hairGain>=1.?rig.v[5].rgb:mix(vec3(1.),rig.v[5].rgb,hairGain);
+        for(int j=0;j<int(rig.v[0].x);j++){
+            int index=8+6*j;
+            vec3 contribution=illuminate(index,id,base,N,V,P);
+            if(rig.v[index+3].w==0.)key+=contribution;else rim+=contribution;
+        }
+    }
+    if(hair){key*=rig.v[113].w;rim*=rig.v[113].w;}
+    // The ink lies above the light groups. Reveal underlying eyes without relighting them.
+    finish(p,size,a.a,mix(base,under,through),key*(1.-through)*rig.v[60].x,rim*(1.-through)*rig.v[60].y,mix(decode(inkColor),under,through),sat(ink));
+}
