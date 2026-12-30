@@ -6,6 +6,7 @@ from hashlib import file_digest
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -78,7 +79,88 @@ def _resolution(render):
     return even_factor * unit_x, even_factor * unit_y
 
 
+def _render_device(scene, mode, requested=None):
+    """Freeze the device in the private snapshot before SOURCE_C5 probes it."""
+    if scene.render.engine != "CYCLES":
+        return {"backend": "GRAPHICS"}
+    cycles = scene.cycles
+    if mode not in {"GPU", "CPU", "SOURCE"}:
+        raise ValueError("未知的 Cycles 设备选项")
+    device = cycles.device if mode == "SOURCE" else mode
+    if device == "CPU":
+        if cycles.use_denoising and (cycles.denoiser == "OPTIX" or
+                (mode == "SOURCE" and cycles.denoising_use_gpu)):
+            raise ValueError("当前降噪需要 GPU。请选择 GPU 或在场景中改用 CPU 降噪")
+        if mode != "SOURCE":
+            cycles.device = "CPU"
+            if cycles.use_denoising:
+                cycles.denoising_use_gpu = False
+        return {"backend": "CPU"}
+    if device != "GPU":
+        raise ValueError("当前场景使用了无法提交批渲染的 Cycles 设备")
+    if cycles.use_guiding:
+        raise ValueError("路径引导只支持 CPU。请选仅 CPU 或在场景中关闭路径引导")
+
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    for backend in ([requested["backend"]] if requested else ["OPTIX", "CUDA"]):
+        if backend not in {"OPTIX", "CUDA"}:
+            raise ValueError("此批渲染入口仅支持 OptiX 或 CUDA 显卡")
+        cards = [d for d in prefs.get_devices_for_type(backend)
+                 if d.type == backend and d.meets_driver_requirement
+                 and (not requested or d.id == requested["id"])]
+        if not cards:
+            continue
+        if len(cards) != 1:
+            raise ValueError("请在偏好设置的 Cycles 渲染设备中勾选一张用于批渲染的显卡")
+        prefs.compute_device_type = backend
+        ident = cards[0].id
+        for item in prefs.devices:
+            item.use = item.type == backend and item.id == ident
+        if prefs.get_num_gpu_devices() != 1 or prefs.has_multi_device():
+            raise ValueError("无法单独启用选定的显卡")
+        if cycles.use_denoising and cycles.denoiser == "OPTIX" and (
+                backend != "OPTIX" or (mode == "SOURCE" and not cycles.denoising_use_gpu)):
+            raise ValueError("OptiX 降噪需要 OptiX 后端和 GPU 降噪，请检查场景与偏好设置")
+        if mode != "SOURCE":
+            cycles.device = "GPU"
+            if cycles.use_denoising:
+                cycles.denoising_use_gpu = True
+        if cycles.use_denoising and cycles.denoising_use_gpu:
+            supported = (prefs.has_optixdenoiser_gpu_devices() if cycles.denoiser == "OPTIX"
+                         else prefs.has_oidn_gpu_devices())
+            if not supported:
+                raise ValueError("选定的显卡不支持场景降噪算法，请检查设备或降噪设置")
+        return {"backend": backend, "id": ident}
+    raise ValueError("找不到可用的指定显卡。请检查 Cycles 渲染设备，或手动选择仅 CPU")
+
+
+def native_manifest(document):
+    """Check only the native route here. The scheduler validates and freezes each shot."""
+    if (not isinstance(document, dict) or document.get("version") != "1.0"
+            or document.get("backend") != "local" or not isinstance(document.get("delivery"), dict)
+            or set(document) - {"version", "backend", "shots", "delivery", "cpu_threads", "min_free_mb"}):
+        raise ValueError("请使用本地 1.0 批渲染清单")
+    shots = document.get("shots")
+    if not isinstance(shots, list) or not 1 <= len(shots) <= 32:
+        raise ValueError("自研批次须包含 1–32 个镜头")
+    for shot in shots:
+        if (not isinstance(shot, dict) or shot.get("settings") not in ("encore", "dye", "native_shot")
+                or not isinstance(shot.get("project"), str)
+                or not isinstance(shot.get("expected_sha256"), str)
+                or not re.fullmatch("[a-f0-9]{64}", shot["expected_sha256"])):
+            raise ValueError("请逐镜提供自研渲染器保存的镜头清单及版本摘要")
+        project = Path(shot["project"])
+        if (not project.is_absolute() or project.suffix.lower() != ".json"
+                or project.is_symlink() or not project.is_file() or project.resolve() != project):
+            raise ValueError("每个自研镜头须指定已冻结 JSON 契约的绝对路径")
+    return document
+
+
 def _prepare(request, project):
+    if request["settings"]["engine"] == "NATIVE":
+        # Never assign this UI option to scene.render.engine. Native requests
+        # contain data only. Tools and the launcher come from the host.
+        return native_manifest(request.get("native_manifest"))
     scene = bpy.data.scenes[request["scene"]]
     layer = scene.view_layers[request["layer"]]
     choices = request["settings"]
@@ -90,6 +172,7 @@ def _prepare(request, project):
     engine = scene.render.engine
     if engine not in {"CYCLES", "BLENDER_EEVEE"}:
         raise ValueError("请选择 Cycles 或 EEVEE 引擎")
+    device = {"backend": "CPU"} if linux else _render_device(scene, choices.get("device", "GPU"), request.get("gpu"))
     if choices["samples"]:
         if engine == "CYCLES":
             scene.cycles.samples = choices["samples"]
@@ -144,12 +227,15 @@ def _prepare(request, project):
     common = {
         "project": str(project), "expected_sha256": digest, "scene": scene.name,
         "view_layer": layer.name, "settings": "source",
-        "device": {"backend": "CPU" if engine == "CYCLES" else "GRAPHICS"},
+        "device": device,
         "delivery_profile": profile, "output_passes": passes, "compositor_enabled": choices["composite"],
     }
-    if linux:
-        # The Windows panel bundle supports extra delivery fields that the Linux
-        # short-review protocol does not accept. Never silently drop an enabled pass.
+    portable = (Path(request["launcher"]).parent / "batch_cli.py").is_file()
+    if portable and not linux:
+        if choices["multilayer"] or choices["composite"] or fps != 24 or width * 9 != height * 16:
+            raise ValueError("便携版只支持 16:9、24 fps、无合成的 PNG 审片")
+    if linux or portable:
+        # Both portable protocols use a fixed 1080p review profile.
         for key in ("delivery_profile","output_passes","compositor_enabled"):
             del common[key]
         width, height = 1920, 1080
@@ -173,7 +259,8 @@ def main(request_file):
     cancel = work / "cancel"
     directory = ""
     try:
-        _write(status_path, {"progress": 0.08, "detail": "准备场景快照"})
+        detail = "核对已冻结清单" if request["settings"]["engine"] == "NATIVE" else "准备场景快照"
+        _write(status_path, {"progress": 0.08, "detail": detail})
         _write(manifest_path, _prepare(request, work / "render-ready.blend"))
         if cancel.exists():
             _write(result_path, {"ok": True, "state": "paused", "message": "已取消提交"})

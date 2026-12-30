@@ -466,8 +466,11 @@ def resolve_batch_artifact(directory, value):
             or ".." in relative.parts or any(":" in part for part in relative.parts)):
         raise ValueError("产物路径须在当前批次中")
     path = (root / relative).resolve()
-    if not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() != ".mp4":
-        raise ValueError("找不到批次内可播放的视频")
+    native_still = (len(relative.parts) == 4 and relative.parts[0] == "shots" and
+                    relative.parts[1].startswith("s-") and relative.parts[2:] == ("final-frames", "frame-000001.png")
+                    and path == root / relative)
+    if not path.is_relative_to(root) or not path.is_file() or (path.suffix.lower() != ".mp4" and not native_still):
+        raise ValueError("找不到批次内的视频或静帧")
     return path
 
 
@@ -1117,7 +1120,7 @@ class RBW_OT_refresh(bpy.types.Operator):
 
 class RBW_OT_open_artifact(bpy.types.Operator):
     bl_idname = "rbw.open_artifact"
-    bl_label = "打开视频"
+    bl_label = "打开审片文件"
 
     artifact: StringProperty(options={"SKIP_SAVE"})
 

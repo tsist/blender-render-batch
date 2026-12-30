@@ -10,7 +10,9 @@ import tempfile
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 
-from . import _directory_property, _draw_batch, _draw_controls, _linux_selected, _linux_python, _linux_enabled
+from . import LAUNCH_LIMIT, _directory_property, _draw_batch, _draw_controls, _read_json_file
+from .batch_worker import native_manifest
+from . import _linux_selected, _linux_python, _linux_enabled
 from . import _draw_recovery, _jobs_root_property, _launcher_file, _launcher_property, _text, refresh
 from ._ui_kit import (
     BackgroundJobRunner, HUDManager, IconPack, SidebarDock, draw_brand_header, ensure_object_mode,
@@ -25,10 +27,22 @@ _PROPERTY = "render_batch_ui"
 _cancel_request = None
 
 
+_ENGINES = (
+    ("SOURCE", "沿用场景", ""), ("BLENDER_EEVEE", "EEVEE", ""), ("CYCLES", "Cycles", ""),
+)
+if sys.platform == "win32":
+    _ENGINES += (("NATIVE", "自研渲染器", "读取 Encore、Dye 或 Native Shot 的冻结清单，保留当前工程"),)
+
+
 class RBW_PG_workbench(bpy.types.PropertyGroup):
-    engine: EnumProperty(name="渲染引擎", items=(
-        ("SOURCE", "沿用场景", ""), ("BLENDER_EEVEE", "EEVEE", ""), ("CYCLES", "Cycles", ""),
-    ))
+    engine: EnumProperty(name="渲染引擎", items=_ENGINES)
+    native_manifest: StringProperty(name="冻结清单", subtype="FILE_PATH", options={"SKIP_SAVE"},
+                                    description="本地批渲染 1.0 JSON，支持 encore、dye 和 native_shot")
+    device: EnumProperty(name="Cycles 设备", items=(
+        ("GPU", "GPU 渲染与降噪", "在批次副本中使用显卡，已启用的降噪保留原算法"),
+        ("SOURCE", "沿用场景", "保留场景的渲染设备和降噪开关"),
+        ("CPU", "仅 CPU", "在批次副本中使用 CPU，适合锁定 CPU 的任务"),
+    ), default="GPU")
     scope: EnumProperty(name="帧范围", items=(
         ("STILL", "代表帧", "试渲当前帧"), ("SEQUENCE", "镜头序列", "有镜头表时依镜头表提交"),
     ), default="STILL")
@@ -107,10 +121,35 @@ def start_linux_resume(context, batch, jobs, launcher, python):
     _cancel_request = job / "cancel"
 
 
+def _selected_gpu(context, scene, settings):
+    """Pass the one enabled device to the otherwise factory-configured worker."""
+    engine = scene.render.engine if settings.engine == "SOURCE" else settings.engine
+    if engine != "CYCLES":
+        return None
+    mode = scene.cycles.device if settings.device == "SOURCE" else settings.device
+    if mode == "CPU":
+        return None
+    if scene.cycles.use_guiding:
+        raise ValueError("路径引导只支持 CPU。请选仅 CPU 或在场景中关闭路径引导")
+    addon = context.preferences.addons.get("cycles")
+    if not addon or not addon.preferences:
+        raise ValueError("请先启用 Cycles")
+    prefs = addon.preferences
+    backend = prefs.compute_device_type
+    if backend == "NONE" and not prefs.is_property_set("compute_device_type"):
+        return None  # Unconfigured factory session. Discover in the background.
+    if backend not in {"OPTIX", "CUDA"}:
+        raise ValueError("请在偏好设置中启用 OptiX 或 CUDA，或选择仅 CPU")
+    chosen = [d.id for d in prefs.devices if d.type == backend and d.use]
+    if len(chosen) != 1:
+        raise ValueError("请在 Cycles 渲染设备中勾选一张用于批渲染的显卡")
+    return {"backend": backend, "id": chosen[0]}
+
+
 class RBW_OT_submit(bpy.types.Operator):
     bl_idname = "rbw.submit_from_scene"
     bl_label = "提交后台批渲"
-    bl_description = "从当前场景或镜头表创建独立快照并提交后台批渲染"
+    bl_description = "提交当前场景、镜头表快照或已冻结的自研清单"
 
     def execute(self, context):
         global _cancel_request
@@ -120,44 +159,67 @@ class RBW_OT_submit(bpy.types.Operator):
         if _RUNNER.running:
             return {"CANCELLED"}
         try:
+            native = settings.engine == "NATIVE"
+            if native:
+                selected = _launcher_file(manager)
+                if sys.platform != "win32" or (selected and (selected.parent / "batch_cli.py").is_file()):
+                    raise ValueError("自研渲染需要支持冻结镜头的 Windows 完整版启动器")
             launcher, pwsh, ffmpeg, ffprobe = _tools(manager)
+            if native:
+                # Capture the selected document now so a later edit to the
+                # source file cannot change a queued submission.
+                path = Path(bpy.path.abspath(settings.native_manifest))
+                if not path.is_absolute() or path.suffix.lower() != ".json" or not path.is_file():
+                    raise ValueError("请选择已冻结的自研批渲染 JSON 清单")
+                document = native_manifest(_read_json_file(path, LAUNCH_LIMIT, "自研清单"))
+            else:
+                gpu = None if sys.platform == "linux" else _selected_gpu(context, scene, settings)
             jobs_text = getattr(manager, _jobs_root_property)
             jobs = Path(bpy.path.abspath(jobs_text)).resolve() if jobs_text else launcher.parent / "runtime" / "blenderctl" / "jobs"
             jobs.mkdir(parents=True, exist_ok=True)
             run_parent = jobs / "gui-submissions"
             run_parent.mkdir(exist_ok=True)
             job = Path(tempfile.mkdtemp(prefix="render-", dir=run_parent))
-            snapshot = job / "scene.blend"
-            with ensure_object_mode(context):
-                if bpy.ops.wm.save_as_mainfile(filepath=str(snapshot), copy=True, relative_remap=True) != {"FINISHED"}:
-                    raise RuntimeError("无法保存当前工作快照")
-
-            shot_table = getattr(scene, "camera_live_shots", ())
-            if settings.scope == "STILL":
-                frame = min(scene.frame_end, max(scene.frame_current, scene.frame_start))
-                shots = [(scene.camera, frame, frame)]
-            elif shot_table:
-                shots = [(shot.camera, shot.first, shot.last) for shot in shot_table]
-            else:
-                shots = [(scene.camera, scene.frame_start, scene.frame_end)]
-            if not 1 <= len(shots) <= 32 or any(camera is None or first > last for camera, first, last in shots):
-                raise ValueError("请检查镜头表的相机和起止帧。单批支持 1–32 个镜头")
-
             request_path, status_path, result_path = (job / name for name in ("request.json", "progress.json", "result.json"))
             request = {
-                "scene": scene.name, "layer": context.view_layer.name,
-                "settings": {field: getattr(settings, field) for field in (
-                    "engine", "samples", "multilayer", "depth", "mist", "crypto", "denoise", "groups", "composite",
-                )},
-                "shots": [{"camera": camera.name, "first": first, "last": last} for camera, first, last in shots],
                 "jobs": str(jobs), "launcher": str(launcher), "pwsh": str(pwsh),
                 "ffmpeg": str(ffmpeg), "ffprobe": str(ffprobe),
             }
+            if native:
+                request.update(settings={"engine": "NATIVE"}, native_manifest=document)
+                inputs = ["--disable-autoexec"]
+            else:
+                snapshot = job / "scene.blend"
+                with ensure_object_mode(context):
+                    if bpy.ops.wm.save_as_mainfile(filepath=str(snapshot), copy=True, relative_remap=True) != {"FINISHED"}:
+                        raise RuntimeError("无法保存当前工作快照")
+                inputs = [str(snapshot)]
+                shot_table = getattr(scene, "camera_live_shots", ())
+                if settings.scope == "STILL":
+                    frame = min(scene.frame_end, max(scene.frame_current, scene.frame_start))
+                    shots = [(scene.camera, frame, frame)]
+                elif shot_table:
+                    shots = [(shot.camera, shot.first, shot.last) for shot in shot_table]
+                else:
+                    shots = [(scene.camera, scene.frame_start, scene.frame_end)]
+                if not 1 <= len(shots) <= 32 or any(camera is None or first > last for camera, first, last in shots):
+                    raise ValueError("请检查镜头表的相机和起止帧。单批支持 1–32 个镜头")
+                request.update(
+                    scene=scene.name, layer=context.view_layer.name,
+                    settings={field: getattr(settings, field) for field in (
+                        "engine", "device", "samples", "multilayer", "depth", "mist", "crypto", "denoise", "groups", "composite",
+                    )},
+                    shots=[{"camera": camera.name, "first": first, "last": last} for camera, first, last in shots],
+                )
+                if gpu:
+                    request["gpu"] = gpu
             if sys.platform == "linux":
                 from .linux_panel import validate
+                request["settings"].pop("device")
                 request["mode"] = "linux-cpu-review"
                 request["python"] = request.pop("pwsh")
                 validate(scene, request["settings"], request["shots"])
+                inputs.insert(0, "--disable-autoexec")
             request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
             scene_name = scene.name
 
@@ -173,7 +235,7 @@ class RBW_OT_submit(bpy.types.Operator):
                     _report(target, result.get("message") or result.get("error") or "后台批渲染未返回结果", kind)
 
             _RUNNER.start(
-                [bpy.app.binary_path, "--background", "--factory-startup", "--offline-mode", *(["--disable-autoexec"] if sys.platform == "linux" else []), str(snapshot),
+                [bpy.app.binary_path, "--background", "--factory-startup", "--offline-mode", *inputs,
                  "--python-exit-code", "1", "--python", str(Path(__file__).with_name("batch_worker.py")),
                  "--", str(request_path)],
                 label="批渲染", status_file=status_path, result_file=result_path, on_complete=complete,
@@ -231,31 +293,43 @@ class RBW_PT_batch_status(bpy.types.Panel):
             if directory:
                 layout.label(text=f"当前批次 {Path(directory).name}")
         shots = getattr(scene, "camera_live_shots", ())
-        if settings.scope == "SEQUENCE" and shots:
-            layout.label(text=f"镜头表 · {len(shots)} 镜", icon="CAMERA_DATA")
-        else:
-            prop_column(layout).prop(scene, "camera", text="渲染相机")
-        layout.prop(settings, "scope", expand=True)
+        native = settings.engine == "NATIVE"
+        if not native:
+            if settings.scope == "SEQUENCE" and shots:
+                layout.label(text=f"镜头表 · {len(shots)} 镜", icon="CAMERA_DATA")
+            else:
+                prop_column(layout).prop(scene, "camera", text="渲染相机")
+            layout.prop(settings, "scope", expand=True)
         props = prop_column(layout)
         props.prop(settings, "engine")
-        props.prop(settings, "samples")
+        if native:
+            props.prop(settings, "native_manifest")
+            layout.label(text="相机、帧范围和交付设置沿用冻结清单", icon="INFO")
+            ready = bool(settings.native_manifest.strip())
+        else:
+            if sys.platform != "linux" and (settings.engine == "CYCLES" or (
+                    settings.engine == "SOURCE" and scene.render.engine == "CYCLES")):
+                props.prop(settings, "device")
+            props.prop(settings, "samples")
+            ready = bool(scene.camera or (settings.scope == "SEQUENCE" and shots))
         if sys.platform == "linux":
             props.prop(manager, _launcher_property, text="batch_cli.py")
             props.prop(manager, _linux_python, text="Python 解释器")
             props.prop(manager, _linux_enabled)
         primary_button(layout, "rbw.submit_from_scene", "提交后台批渲",
                        icon_value=_ICONS.action_id("batch_submit"),
-                       enabled=not _RUNNER.running and bool(scene.camera or (settings.scope == "SEQUENCE" and shots)))
+                       enabled=not _RUNNER.running and ready)
 
-        _, body = section_panel(layout, "rbw_passes", "分层 EXR 与审片",
-                                icon_value=_ICONS.action_id("exr_passes"), default_closed=True)
-        if body is not None:
-            body.prop(settings, "multilayer")
-            if settings.multilayer:
-                for field in ("depth", "mist", "crypto", "denoise", "groups"):
-                    body.prop(settings, field)
-            body.prop(settings, "composite")
-            body.label(text="随批次生成 H.264 审片", icon="FILE_MOVIE")
+        if not native:
+            _, body = section_panel(layout, "rbw_passes", "分层 EXR 与审片",
+                                    icon_value=_ICONS.action_id("exr_passes"), default_closed=True)
+            if body is not None:
+                body.prop(settings, "multilayer")
+                if settings.multilayer:
+                    for field in ("depth", "mist", "crypto", "denoise", "groups"):
+                        body.prop(settings, field)
+                body.prop(settings, "composite")
+                body.label(text="随批次生成 H.264 审片", icon="FILE_MOVIE")
         _, body = section_panel(layout, "rbw_monitor", "批次监控与镜头结果",
                                 icon_value=_ICONS.action_id("batch_monitor"), default_closed=True)
         selected = _text(getattr(manager, _directory_property))

@@ -2,9 +2,22 @@
 
 Render an ordered list of Blender animation shots in the background. Get preview and final review movies, lossless frame sequences, and per-frame verification records. The Blender sidebar can inspect the batch and request resume. Failed shots can leave marked placeholders in the ordered review while completed shots remain available.
 
-## Install and run on Windows
+## Blender 5.3 on Windows
 
-1. Install the **Render Batch Workflow** ZIP from [GitHub Releases](https://github.com/tsist/blender-render-batch/releases) using Blender's **Preferences → Get Extensions → Install from Disk**. Use Blender 5.3.0 or 5.2.1 LTS on Windows.
+[Download the tested Windows extension](packages/render-batch-1.0.0-native-cg.zip) for an installation with a compatible full project launcher. The ZIP contains the panel and its background worker. The native renderer, its GPU binaries and captured scenes are separate dependencies. The portable CLI in this repository accepts ordinary Blender projects and cannot execute native captures.
+
+In the **渲染批次** sidebar, select the full project’s `blenderctl.ps1`, choose **自研渲染器**, and select a trusted, frozen JSON batch. This keeps the current scene open. Use the shot’s **final** output to inspect a Dye still. A Native Shot can produce a movie even for a single frame. See the [agent skill](skills/blender-render-batch/SKILL.md) for input and recovery requirements.
+
+Both the earlier build and this ZIP report 1.0.0. Check that **自研渲染器** appears in the engine list after enabling the extension. The [source tree](runtime/tools/render_batch_workflow_addon) also retains the Linux CPU workflow and guards for the portable launcher. The Windows ZIP is the tested project build.
+
+## Portable batch example on Windows
+
+1. For the portable launcher on Windows with Blender 5.3, build the sidebar ZIP from this checkout. Run the command below at the repository root, then choose **Preferences → Get Extensions → Install from Disk**. The portable profile uses 16:9 at 24 fps without multilayer EXR or compositing. The Windows native ZIP above requires the full project launcher.
+
+   ```powershell
+   git archive --format=zip --output=render-batch-panel.zip HEAD:runtime/tools/render_batch_workflow_addon
+   ```
+
 2. Keep the release source or CLI bundle on disk. Use PowerShell 7, the selected Blender installation's bundled Python or Python 3.13, and FFmpeg plus FFprobe with `zscale`, `libx264`, and `drawtext`. Install Blender and FFmpeg separately.
 3. Generate an entirely procedural demo. The argument after `--` is a new directory.
 
@@ -21,7 +34,7 @@ You may set `BLENDERCTL_PYTHON` to the path of your Python interpreter. Use `--j
 
 Open the **渲染批次 (Render Batch)** tab in Blender's 3D View sidebar. Set the batch directory from the CLI receipt, or locate a batch for the saved project from the job root. To resume from the panel, select the release's `blenderctl.ps1` launcher.
 
-See the [agent skill](skills/blender-render-batch/SKILL.md), [local manifest and commands](skills/blender-render-batch/references/local.md), and [Colab guide](skills/blender-render-batch/references/colab.md).
+See the [agent skill](skills/blender-render-batch/SKILL.md), [local manifest and commands](skills/blender-render-batch/references/local-1.0.md), and [Colab guide](skills/blender-render-batch/references/colab.md).
 
 ## Scope
 
